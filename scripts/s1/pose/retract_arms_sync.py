@@ -93,21 +93,25 @@ def ik_with_retry(motion, chain, tgt, seed):
     return None, last
 
 
-def plan(motion, cur, dist, tcp_speed, common_dir):
+def plan(motion, cur, dist, tcp_speed, common_dir, move_vec=None):
     """两臂直线采样 + 逐点 IK（带种子/重试/连续性/z 检查）→ 14 关节采样表。
 
-    common_dir=True：双臂沿同一矢量退（朝向角平分线）= 刚体平移，
-    爪间距数学上严格不变（实测每臂各自朝向退会外八收缩 ~5mm/10cm）。
+    common_dir=True：双臂沿同一矢量运动 = 刚体平移，爪间距数学上严格
+    不变（实测每臂各自朝向退会外八收缩 ~5mm/10cm）。move_vec 非空时
+    直接指定 base 系运动方向（--dir right/left/forward/back 微调用）。
     """
     n = max(2, math.ceil(dist / tcp_speed * HZ))
     dt = dist / tcp_speed / n
-    own = {c: pull_dir(cur[c]) for c in CHAINS}
-    if common_dir:
-        v = own["right_arm"] + own["left_arm"]
-        v = v / np.linalg.norm(v)
-        dirs = {c: v for c in CHAINS}
+    if move_vec is not None:
+        dirs = {c: move_vec for c in CHAINS}
     else:
-        dirs = own
+        own = {c: pull_dir(cur[c]) for c in CHAINS}
+        if common_dir:
+            v = own["right_arm"] + own["left_arm"]
+            v = v / np.linalg.norm(v)
+            dirs = {c: v for c in CHAINS}
+        else:
+            dirs = own
     q_prev = {}
     table = []
     z_err_max = 0.0
@@ -117,7 +121,10 @@ def plan(motion, cur, dist, tcp_speed, common_dir):
         row = []
         for c in CHAINS:
             tgt = cur[c].copy()
-            tgt[0:3] = cur[c][0:3] - dirs[c] * s
+            if move_vec is not None:
+                tgt[0:3] = cur[c][0:3] + move_vec * s   # --dir 语义=运动矢量，直接加
+            else:
+                tgt[0:3] = cur[c][0:3] - dirs[c] * s    # 默认回撤：pull_dir 指向料架，取负=退出
             q, err = ik_with_retry(motion, c, tgt, q_prev.get(c))
             if q is None:
                 raise RuntimeError(f"{c}@s={s:.3f} {err}")
@@ -144,6 +151,9 @@ def main():
     ap.add_argument("--tcp-speed", type=float, default=TCP_SPEED, help=f"末端进给 m/s（默认 {TCP_SPEED}）")
     ap.add_argument("--own-dir", action="store_true",
                     help="各臂沿自身朝向退（默认=公共方向刚体平移，爪间距严格不变）")
+    ap.add_argument("--dir", choices=["back", "forward", "left", "right"],
+                    help="base 系运动方向（微调用；back=后退, right=−y, left=+y）。"
+                         "指定后双臂沿该轴刚体平移，优先于 --own-dir")
     ap.add_argument("--dry-run", action="store_true", help="只规划打印，不运动")
     ap.add_argument("--yes", action="store_true", help="跳过回车确认")
     args = ap.parse_args()
@@ -162,12 +172,21 @@ def main():
             print(f"  {c:9s} pos [{', '.join(f'{v:+.4f}' for v in cur[c][0:3])}]")
 
         t0 = time.monotonic()
+        move_vec = None
+        if args.dir:
+            move_vec = {"back":    np.array([-1.0, 0.0, 0.0]),
+                        "forward": np.array([1.0, 0.0, 0.0]),
+                        "left":    np.array([0.0, 1.0, 0.0]),
+                        "right":   np.array([0.0, -1.0, 0.0])}[args.dir]
         table, dt, j_step_max, z_err_max, dirs = plan(
-            motion, cur, args.distance, args.tcp_speed, common_dir=not args.own_dir)
+            motion, cur, args.distance, args.tcp_speed,
+            common_dir=not args.own_dir, move_vec=move_vec)
         n = len(table)
         print(f"\n规划完成（{time.monotonic()-t0:.1f}s，零运动）：")
-        print(f"  模式={'公共方向(爪距不变)' if not args.own_dir else '各自朝向'}  "
-              f"退向 [{dirs['right_arm'][0]:+.3f}, {dirs['right_arm'][1]:+.3f}]")
+        mode = (f"--dir {args.dir}" if move_vec is not None else
+                ("公共方向(爪距不变)" if not args.own_dir else "各自朝向"))
+        print(f"  模式={mode}  "
+              f"运动矢量 [{dirs['right_arm'][0]:+.3f}, {dirs['right_arm'][1]:+.3f}]")
         print(f"  采样 {n} 点 @ {HZ:.0f}Hz  时长 {n*DT:.1f}s  "
               f"关节步峰值 {j_step_max*1000:.1f}mrad  z 误差峰值 {z_err_max*1000:.2f}mm")
         if args.dry_run:
