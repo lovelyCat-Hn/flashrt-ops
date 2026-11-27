@@ -31,8 +31,9 @@ __pycache__/
 *.app
 
 # ── 数据/教学材料不进仓 ──
+# data/ = 机体本地数据（SLAM 点位标签等，换设备不通用）
 datasets/
-data/          # 机体本地数据（SLAM 点位标签等，换设备不通用）
+data/
 g1_joint_test_src/lesson_*
 g1_joint_test_src/__pycache__/
 
