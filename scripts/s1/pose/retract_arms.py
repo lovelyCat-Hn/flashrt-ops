@@ -79,7 +79,8 @@ def fire(motion, chain, target):
         target.tolist(), chain, "base_link",
         enable_collision_check=True, is_blocking=False,
         timeout=STEP_TIMEOUT_S, params=p)
-    if st != gm.MotionStatus.SUCCESS:
+    # 非阻塞模式回执语义：SUCCESS=已受理，IN_PROGRESS=已启动未到位——都算下发成功
+    if st != gm.MotionStatus.SUCCESS and st != gm.MotionStatus.IN_PROGRESS:
         raise RuntimeError(f"{chain} 下发失败: {motion.status_to_string(st)}")
 
 
