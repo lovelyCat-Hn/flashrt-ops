@@ -71,11 +71,43 @@ def pull_dir(pose):
     return d / n
 
 
-def plan(motion, cur, dist, tcp_speed):
-    """两臂直线采样 + 逐点 IK（带种子/连续性/z 检查）→ 14 关节采样表。"""
+def ik_with_retry(motion, chain, tgt, seed):
+    """单点 IK，跳变/失败重试 ≤3 次（求解器偶发翻分支，实测 11-27）。"""
+    last = None
+    for attempt in range(3):
+        st, sol = motion.inverse_kinematics(
+            tgt.tolist(), [chain], target_frame="EndEffector",
+            reference_frame="base_link",
+            initial_joint_positions={chain: seed} if seed is not None else {},
+            enable_collision_check=True)
+        if st != gm.MotionStatus.SUCCESS:
+            last = f"IK 失败: {motion.status_to_string(st)}"
+            continue
+        q = np.array(sol[chain], dtype=float)
+        if seed is not None:
+            step = float(np.abs(q - seed).max())
+            if step > JOINT_STEP_CAP:
+                last = f"解跳变 {step:.3f}rad（j{int(np.abs(q-seed).argmax())+1}）"
+                continue
+        return q, None
+    return None, last
+
+
+def plan(motion, cur, dist, tcp_speed, common_dir):
+    """两臂直线采样 + 逐点 IK（带种子/重试/连续性/z 检查）→ 14 关节采样表。
+
+    common_dir=True：双臂沿同一矢量退（朝向角平分线）= 刚体平移，
+    爪间距数学上严格不变（实测每臂各自朝向退会外八收缩 ~5mm/10cm）。
+    """
     n = max(2, math.ceil(dist / tcp_speed * HZ))
     dt = dist / tcp_speed / n
-    dirs = {c: pull_dir(cur[c]) for c in CHAINS}
+    own = {c: pull_dir(cur[c]) for c in CHAINS}
+    if common_dir:
+        v = own["right_arm"] + own["left_arm"]
+        v = v / np.linalg.norm(v)
+        dirs = {c: v for c in CHAINS}
+    else:
+        dirs = own
     q_prev = {}
     table = []
     z_err_max = 0.0
@@ -86,19 +118,12 @@ def plan(motion, cur, dist, tcp_speed):
         for c in CHAINS:
             tgt = cur[c].copy()
             tgt[0:3] = cur[c][0:3] - dirs[c] * s
-            st, sol = motion.inverse_kinematics(
-                tgt.tolist(), [c], target_frame="EndEffector",
-                reference_frame="base_link",
-                initial_joint_positions={c: q_prev[c]} if c in q_prev else {},
-                enable_collision_check=True)
-            if st != gm.MotionStatus.SUCCESS:
-                raise RuntimeError(f"IK 失败 {c}@s={s:.3f}: {motion.status_to_string(st)}")
-            q = np.array(sol[c], dtype=float)
+            q, err = ik_with_retry(motion, c, tgt, q_prev.get(c))
+            if q is None:
+                raise RuntimeError(f"{c}@s={s:.3f} {err}")
             if c in q_prev:
                 step = float(np.abs(q - q_prev[c]).max())
                 j_step_max = max(j_step_max, step)
-                if step > JOINT_STEP_CAP:
-                    raise RuntimeError(f"IK 解跳变 {c}@s={s:.3f}：单步 {step:.3f} rad > {JOINT_STEP_CAP}")
             st2, fk = motion.forward_kinematics(
                 f"{c}_end_effector_mount_link", "base_link", {c: q.tolist()})
             if st2 != gm.MotionStatus.SUCCESS:
@@ -110,13 +135,15 @@ def plan(motion, cur, dist, tcp_speed):
             q_prev[c] = q
             row.append(q)
         table.append(np.concatenate(row))   # 14 关节
-    return table, dt, j_step_max, z_err_max
+    return table, dt, j_step_max, z_err_max, dirs
 
 
 def main():
     ap = argparse.ArgumentParser(description="双臂真·同步恒高直线回撤（共享时间轴单流）")
     ap.add_argument("--distance", type=float, default=0.10, help="总回撤距离 m（默认 0.10）")
     ap.add_argument("--tcp-speed", type=float, default=TCP_SPEED, help=f"末端进给 m/s（默认 {TCP_SPEED}）")
+    ap.add_argument("--own-dir", action="store_true",
+                    help="各臂沿自身朝向退（默认=公共方向刚体平移，爪间距严格不变）")
     ap.add_argument("--dry-run", action="store_true", help="只规划打印，不运动")
     ap.add_argument("--yes", action="store_true", help="跳过回车确认")
     args = ap.parse_args()
@@ -135,9 +162,12 @@ def main():
             print(f"  {c:9s} pos [{', '.join(f'{v:+.4f}' for v in cur[c][0:3])}]")
 
         t0 = time.monotonic()
-        table, dt, j_step_max, z_err_max = plan(motion, cur, args.distance, args.tcp_speed)
+        table, dt, j_step_max, z_err_max, dirs = plan(
+            motion, cur, args.distance, args.tcp_speed, common_dir=not args.own_dir)
         n = len(table)
         print(f"\n规划完成（{time.monotonic()-t0:.1f}s，零运动）：")
+        print(f"  模式={'公共方向(爪距不变)' if not args.own_dir else '各自朝向'}  "
+              f"退向 [{dirs['right_arm'][0]:+.3f}, {dirs['right_arm'][1]:+.3f}]")
         print(f"  采样 {n} 点 @ {HZ:.0f}Hz  时长 {n*DT:.1f}s  "
               f"关节步峰值 {j_step_max*1000:.1f}mrad  z 误差峰值 {z_err_max*1000:.2f}mm")
         if args.dry_run:
