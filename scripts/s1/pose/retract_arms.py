@@ -133,10 +133,12 @@ def main():
             d = min(step, args.distance - done)
             targets = {c: pull_target(moved[c], d) for c in CHAINS}
             t0 = time.monotonic()
-            for c in CHAINS:                      # 背靠背下发≈同时启动
-                fire(motion, c, targets[c])
             drift = {}
+            # 实测（11-27）：规划器同一时刻只跑一条链——双臂背靠背下发时
+            # 第二臂标 IN_PROGRESS 却被饿死（30s 窗口内纹丝不动）。改串行：
+            # 每臂独立「下发→等到位」，恒高直线语义不变。
             for c in CHAINS:
+                fire(motion, c, targets[c])
                 moved[c], err = converge(motion, c, targets[c],
                                          time.monotonic() + STEP_TIMEOUT_S)
                 drift[c] = abs(moved[c][2] - cur[c][2])
