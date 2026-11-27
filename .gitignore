@@ -32,6 +32,7 @@ __pycache__/
 
 # ── 数据/教学材料不进仓 ──
 datasets/
+data/          # 机体本地数据（SLAM 点位标签等，换设备不通用）
 g1_joint_test_src/lesson_*
 g1_joint_test_src/__pycache__/
 
