@@ -1,0 +1,202 @@
+"""双臂真·同步恒高直线回撤（单流 14 关节共享时间轴，2026-11-27）。
+
+需求：水平和垂直高度相对静止地收回，且双臂严格同步。
+架构（前提全部 11-27 实测验证）：
+  1. 两臂回撤直线各自采样（30Hz，TCP 匀速）——z 锁死、姿态锁死，恒高直线
+     由构造保证；
+  2. SDK inverse_kinematics 逐点求关节解（上一采样点作种子防解跳变），
+     FK 回代验证每采样点 z 误差；关节连续性检查（防 IK 解翻转）——
+     规划阶段零运动；
+  3. 合并为一条 14 关节轨迹（右7+左7），单流 set_joint_commands_batch
+     逐拍下发（每拍 1 点、tfs=dt=1/30s，R1×fr1 工作点同款）——双臂在
+     同一时间轴上，硬件级同步。
+
+⚠ 会真实运动双臂。前提：退出槽道直线无遮挡；急停可及。
+依赖 service_motion_plan（IK 用，WORKING 模式在跑）。
+
+用法：
+  PYTHONPATH=/data/galbot/lib ~/miniforge3/envs/flash_pyrt311/bin/python \
+      retract_arms_sync.py --dry-run                # 只规划打印，不运动
+  ... retract_arms_sync.py --distance 0.05          # 首次探步 5cm
+  ... retract_arms_sync.py --distance 0.15 --tcp-speed 0.04
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import sys
+import time
+
+import numpy as np
+
+try:
+    import galbot_sdk.s1 as gm
+    from galbot_sdk.s1 import GalbotMotion, GalbotRobot, JointCommand, Trajectory, TrajectoryPoint
+except ImportError:
+    raise SystemExit("缺 galbot_sdk：PYTHONPATH=/data/galbot/lib 再跑")
+
+CHAINS = ("right_arm", "left_arm")
+ARM_NAMES = [f"right_arm_joint{i}" for i in range(1, 8)] + \
+            [f"left_arm_joint{i}" for i in range(1, 8)]
+HZ = 30.0
+DT = 1.0 / HZ
+TCP_SPEED = 0.05        # 末端进给 m/s
+JOINT_STEP_CAP = 0.05   # 相邻采样点单关节最大差 rad（防 IK 解翻转/超速）
+Z_TOL = 0.0015          # 采样点 FK z 与目标线偏差容限 m
+
+
+def quat_to_mat(q):
+    x, y, z, w = q
+    n = math.sqrt(x*x + y*y + z*z + w*w)
+    x, y, z, w = x/n, y/n, z/n, w/n
+    return np.array([[1-2*(y*y+z*z), 2*(x*y-z*w),   2*(x*z+y*w)],
+                     [2*(x*y+z*w),   1-2*(x*x+z*z), 2*(y*z-x*w)],
+                     [2*(x*z-y*w),   2*(y*z+x*w),   1-2*(x*x+y*y)]])
+
+
+def read_ee(motion, chain):
+    st, pose = motion.get_end_effector_pose_on_chain(chain, "EndEffector", "base_link")
+    if st != gm.MotionStatus.SUCCESS:
+        raise RuntimeError(f"{chain} 末端位姿读取失败: {motion.status_to_string(st)}")
+    return np.array(pose, dtype=float)
+
+
+def pull_dir(pose):
+    R = quat_to_mat(pose[3:7])
+    d = R @ np.array([1.0, 0, 0])
+    d[2] = 0.0
+    n = np.linalg.norm(d)
+    if n < 1e-6:
+        raise RuntimeError("末端 x 轴接近竖直，无法定水平退向")
+    return d / n
+
+
+def plan(motion, cur, dist, tcp_speed):
+    """两臂直线采样 + 逐点 IK（带种子/连续性/z 检查）→ 14 关节采样表。"""
+    n = max(2, math.ceil(dist / tcp_speed * HZ))
+    dt = dist / tcp_speed / n
+    dirs = {c: pull_dir(cur[c]) for c in CHAINS}
+    q_prev = {}
+    table = []
+    z_err_max = 0.0
+    j_step_max = 0.0
+    for i in range(1, n + 1):
+        s = dist * i / n
+        row = []
+        for c in CHAINS:
+            tgt = cur[c].copy()
+            tgt[0:3] = cur[c][0:3] - dirs[c] * s
+            st, sol = motion.inverse_kinematics(
+                tgt.tolist(), [c], target_frame="EndEffector",
+                reference_frame="base_link",
+                initial_joint_positions={c: q_prev[c]} if c in q_prev else {},
+                enable_collision_check=True)
+            if st != gm.MotionStatus.SUCCESS:
+                raise RuntimeError(f"IK 失败 {c}@s={s:.3f}: {motion.status_to_string(st)}")
+            q = np.array(sol[c], dtype=float)
+            if c in q_prev:
+                step = float(np.abs(q - q_prev[c]).max())
+                j_step_max = max(j_step_max, step)
+                if step > JOINT_STEP_CAP:
+                    raise RuntimeError(f"IK 解跳变 {c}@s={s:.3f}：单步 {step:.3f} rad > {JOINT_STEP_CAP}")
+            st2, fk = motion.forward_kinematics(
+                f"{c}_end_effector_mount_link", "base_link", {c: q.tolist()})
+            if st2 != gm.MotionStatus.SUCCESS:
+                raise RuntimeError(f"FK 验证失败 {c}@s={s:.3f}")
+            ze = abs(float(fk[2]) - tgt[2])
+            z_err_max = max(z_err_max, ze)
+            if ze > Z_TOL:
+                raise RuntimeError(f"z 超差 {c}@s={s:.3f}: {ze*1000:.1f}mm > {Z_TOL*1000:.0f}mm")
+            q_prev[c] = q
+            row.append(q)
+        table.append(np.concatenate(row))   # 14 关节
+    return table, dt, j_step_max, z_err_max
+
+
+def main():
+    ap = argparse.ArgumentParser(description="双臂真·同步恒高直线回撤（共享时间轴单流）")
+    ap.add_argument("--distance", type=float, default=0.10, help="总回撤距离 m（默认 0.10）")
+    ap.add_argument("--tcp-speed", type=float, default=TCP_SPEED, help=f"末端进给 m/s（默认 {TCP_SPEED}）")
+    ap.add_argument("--dry-run", action="store_true", help="只规划打印，不运动")
+    ap.add_argument("--yes", action="store_true", help="跳过回车确认")
+    args = ap.parse_args()
+
+    robot, motion = GalbotRobot(), GalbotMotion()
+    try:
+        if not robot.init(set()):
+            print("✗ robot init 失败"); return 2
+        if not motion.init():
+            print("✗ motion init 失败（service_motion_plan 没跑？）"); return 2
+        time.sleep(1)
+
+        cur = {c: read_ee(motion, c) for c in CHAINS}
+        print("当前末端（base_link）：")
+        for c in CHAINS:
+            print(f"  {c:9s} pos [{', '.join(f'{v:+.4f}' for v in cur[c][0:3])}]")
+
+        t0 = time.monotonic()
+        table, dt, j_step_max, z_err_max = plan(motion, cur, args.distance, args.tcp_speed)
+        n = len(table)
+        print(f"\n规划完成（{time.monotonic()-t0:.1f}s，零运动）：")
+        print(f"  采样 {n} 点 @ {HZ:.0f}Hz  时长 {n*DT:.1f}s  "
+              f"关节步峰值 {j_step_max*1000:.1f}mrad  z 误差峰值 {z_err_max*1000:.2f}mm")
+        if args.dry_run:
+            print("dry-run：不运动。")
+            return 0
+        if not args.yes:
+            input(f"\n⚠ 双臂将同步直线回撤 {args.distance:.2f}m / {n*DT:.1f}s。"
+                  "确认退出槽道无遮挡、急停可及后回车…")
+
+        print("\n下发中…")
+        period = DT
+        nxt = time.perf_counter()
+        for i in range(n):
+            traj = Trajectory()
+            traj.joint_names = ARM_NAMES
+            p = TrajectoryPoint()
+            p.time_from_start_second = round(dt, 6)
+            vec = []
+            for v in table[i]:
+                c = JointCommand()
+                c.position = float(v)
+                c.velocity = c.acceleration = c.effort = 0.0
+                vec.append(c)
+            p.joint_command_vec = vec            # getter 返副本：整体赋值
+            traj.points = [p]
+            st = robot.set_joint_commands_batch(traj)
+            if st is not None and getattr(st, "value", 0) != 0:
+                print(f"\n⚠ batch@i={i} → {st}，停发")
+                return 4
+            nxt += period
+            slp = nxt - time.perf_counter()
+            if slp > 0:
+                time.sleep(slp)
+            else:                                 # 迟到不追发，重锚节拍
+                nxt = time.perf_counter()
+
+        time.sleep(0.5)                           # 末点走完
+        fin = {c: read_ee(motion, c) for c in CHAINS}
+        print("\n完成。末端终位：")
+        ok = True
+        for c in CHAINS:
+            dz = (fin[c][2] - cur[c][2]) * 1000
+            print(f"  {c:9s} pos [{', '.join(f'{v:+.4f}' for v in fin[c][0:3])}]  "
+                  f"z 总漂移 {dz:+.2f}mm")
+            if abs(dz) > 5.0:
+                ok = False
+        print("z 高度保持 " + ("合格 ✓" if ok else "⚠ 超 5mm，检查"))
+        return 0
+    except KeyboardInterrupt:
+        print("\n已中断（停发即停，轨迹走完当前拍即静止）", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print(f"同步回撤失败：{exc}", file=sys.stderr)
+        return 1
+    finally:
+        robot.request_shutdown()
+        robot.wait_for_shutdown()
+        robot.destroy()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

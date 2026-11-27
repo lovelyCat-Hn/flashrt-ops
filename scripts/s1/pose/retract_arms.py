@@ -96,13 +96,23 @@ def converge(motion, chain, target, deadline):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="双臂同步恒高直线回撤")
+    ap = argparse.ArgumentParser(description="双臂恒高直线回撤/推进（--push 反向原路推回）")
     ap.add_argument("--distance", type=float, default=0.10, help="总回撤距离 m（默认 0.10，分步执行）")
+    ap.add_argument("--push", action="store_true",
+                    help="反向：沿末端朝向原路推进（恢复退出前姿态用，同样恒高直线）")
     ap.add_argument("--step", type=float, default=STEP, help=f"每小步长度 m（默认 {STEP}）")
+    ap.add_argument("--chains", default="right_arm,left_arm",
+                    help="参与臂，逗号分隔（默认双臂；恢复单侧时务必只选动过的那条）")
     ap.add_argument("--dry-run", action="store_true", help="只读位姿算目标，不运动")
     ap.add_argument("--yes", action="store_true", help="跳过回车确认")
     args = ap.parse_args()
+    sign = -1.0 if args.push else 1.0
     step = min(args.step, args.distance)
+    chains = tuple(s.strip() for s in args.chains.split(",") if s.strip())
+    bad = [c for c in chains if c not in CHAINS]
+    if bad:
+        print(f"✗ 未认臂名 {bad}（可选 {CHAINS}）", file=sys.stderr)
+        return 2
 
     robot, motion = GalbotRobot(), GalbotMotion()
     try:
@@ -112,32 +122,33 @@ def main():
             print("✗ motion init 失败（service_motion_plan 没跑？）"); return 2
         time.sleep(1)
 
-        cur = {c: read_ee(motion, c) for c in CHAINS}
+        cur = {c: read_ee(motion, c) for c in chains}
         print("当前末端（base_link，[x y z qx qy qz qw]）：")
-        for c in CHAINS:
+        for c in chains:
             print(f"  {c:9s} [{', '.join(f'{v:+.4f}' for v in cur[c])}]")
 
         if args.dry_run:
-            for c in CHAINS:
-                t = pull_target(cur[c], step)
-                print(f"  {c} 首步目标 [{', '.join(f'{v:+.4f}' for v in t)}]")
-            print("dry-run：不运动。")
+            for c in chains:
+                t = pull_target(cur[c], step * sign)
+                print(f"  {c} 首步目标 [{' , '.join(f'{v:+.4f}' for v in t)}]")
+            print(f"dry-run：不运动（方向={'推进' if args.push else '回撤'}）。")
             return 0
         if not args.yes:
-            input(f"\n⚠ 双臂将同步直线回撤 {args.distance:.2f}m（{math.ceil(args.distance/step)} 步，"
-                  "z 全程锁死）。确认退出槽道无遮挡、急停可及后回车…")
+            act = "推进" if args.push else "回撤"
+            input(f"\n⚠ 双臂将直线{act}各 {args.distance:.2f}m（{math.ceil(args.distance/step)} 步，"
+                  "z 全程锁死）。确认槽道无遮挡、急停可及后回车…")
 
-        done, moved = 0.0, {c: cur[c] for c in CHAINS}
+        done, moved = 0.0, {c: cur[c] for c in chains}
         n_steps = math.ceil(args.distance / step)
         for i in range(n_steps):
             d = min(step, args.distance - done)
-            targets = {c: pull_target(moved[c], d) for c in CHAINS}
+            targets = {c: pull_target(moved[c], d * sign) for c in chains}
             t0 = time.monotonic()
             drift = {}
             # 实测（11-27）：规划器同一时刻只跑一条链——双臂背靠背下发时
             # 第二臂标 IN_PROGRESS 却被饿死（30s 窗口内纹丝不动）。改串行：
             # 每臂独立「下发→等到位」，恒高直线语义不变。
-            for c in CHAINS:
+            for c in chains:
                 fire(motion, c, targets[c])
                 moved[c], err = converge(motion, c, targets[c],
                                          time.monotonic() + STEP_TIMEOUT_S)
@@ -145,13 +156,13 @@ def main():
             dt = time.monotonic() - t0
             done += d
             print(f"步 {i+1}/{n_steps} 退 {d:.2f}m 用时 {dt:.1f}s  "
-                  f"到位残差 {[f'{c}:{float(np.linalg.norm(moved[c][0:3]-targets[c][0:3]))*1000:.0f}mm' for c in CHAINS]}  "
-                  f"z 累计漂移 {[f'{c}:{drift[c]*1000:.1f}mm' for c in CHAINS]}")
+                  f"到位残差 {[f'{c}:{float(np.linalg.norm(moved[c][0:3]-targets[c][0:3]))*1000:.0f}mm' for c in chains]}  "
+                  f"z 累计漂移 {[f'{c}:{drift[c]*1000:.1f}mm' for c in chains]}")
             if max(drift.values()) > 0.02:
                 print(f"⚠ z 漂移超 2cm，停止后续步（现场确认后可继续）")
                 break
         print(f"\n回撤完成：累计 {done:.2f}m")
-        for c in CHAINS:
+        for c in chains:
             print(f"  {c:9s} 终 [{', '.join(f'{v:+.4f}' for v in moved[c])}]  "
                   f"z 总漂移 {(moved[c][2]-cur[c][2])*1000:+.1f}mm")
         return 0
