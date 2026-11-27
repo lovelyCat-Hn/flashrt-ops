@@ -49,23 +49,59 @@ CACHE_DIR = "/tmp/s1_nav_ui_cache"
 # ─────────────────────────── 地图 → 2D 栅格 ───────────────────────────
 
 def load_pcd_xyz(path):
-    """binary PCD（x y z intensity ring time, 4/4/4/4/2/8 B）→ (N,3) float32 xyz。"""
+    """binary PCD → (N,3) float32 xyz。按文件头 FIELDS/SIZE/COUNT 算字段偏移，
+    自动兼容两种实测布局：
+      引擎原生   x y z intensity ring time（4/4/4/4/2/8 = 26B/点，11-11 图）
+      CloudCompare 导出（2026-11-27 room1102 清洗图，80B/点，x@64 y@68 z@72，
+      夹 12B 填充段与尾 U32 块）——硬编码 26B 旧版读它会出 1e38 乱数。
+    """
     with open(path, "rb") as f:
-        head = f.read(4096)
+        head = f.read(8192)
         di = head.find(b"DATA binary\n")
         if di < 0:
             di = head.find(b"DATA binary\r\n")
         if di < 0:
             raise RuntimeError("只支持 DATA binary 版式的 PCD")
-        n_pts = int([l.split()[1] for l in head.decode(errors="replace").splitlines()
-                     if l.startswith("POINTS")][0])
+        lines = head.decode(errors="replace").splitlines()
+        fields, sizes, counts, n_pts = [], [], [], None
+        for l in lines:
+            p = l.split()
+            if not p:
+                continue
+            if p[0] == "FIELDS":
+                fields = p[1:]
+            elif p[0] == "SIZE":
+                sizes = [int(v) for v in p[1:]]
+            elif p[0] == "COUNT":
+                counts = [int(v) for v in p[1:]]
+            elif p[0] == "POINTS":
+                n_pts = int(p[1])
+            elif p[0] == "DATA":
+                break
+        if not (fields and sizes and n_pts):
+            raise RuntimeError("PCD 头缺少 FIELDS/SIZE/POINTS")
+        counts = counts or [1] * len(fields)
+        if len(counts) != len(fields):
+            raise RuntimeError(f"PCD 头 COUNT 与 FIELDS 数不符：{len(counts)} vs {len(fields)}")
+        pt = sum(s * c for s, c in zip(sizes, counts))
+        offs = {}
+        off = 0
+        for fld, s, c in zip(fields, sizes, counts):
+            if fld in ("x", "y", "z") and c == 1 and s == 4:
+                offs[fld] = off
+            off += s * c
+        if len(offs) != 3:
+            raise RuntimeError(f"PCD 字段里找不到 x/y/z：{fields}")
         data_off = head.find(b"\n", di) + 1
         f.seek(data_off)
-        pt = 26  # 4+4+4+4+2+8
         raw = f.read(n_pts * pt)
-    arr = np.frombuffer(raw, dtype=np.dtype([("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
-                                             ("i", "<f4"), ("ring", "<u2"), ("t", "<f8")]))
-    xyz = np.stack([arr["x"], arr["y"], arr["z"]], axis=1).astype(np.float32)
+        if len(raw) != n_pts * pt:
+            raise RuntimeError(f"PCD 数据不足：HEAD 声称 {pt}B/点×{n_pts}，文件只有 {len(raw)//max(n_pts,1)}B/点")
+    arr = np.frombuffer(raw, dtype=np.uint8).reshape(n_pts, pt)
+    xyz = np.stack([arr[:, offs["x"]:offs["x"] + 4].copy().view(np.float32).reshape(n_pts),
+                    arr[:, offs["y"]:offs["y"] + 4].copy().view(np.float32).reshape(n_pts),
+                    arr[:, offs["z"]:offs["z"] + 4].copy().view(np.float32).reshape(n_pts)],
+                   axis=1).astype(np.float32)
     ok = np.isfinite(xyz).all(axis=1) & (np.abs(xyz) < 200).all(axis=1)
     return xyz[ok]
 
