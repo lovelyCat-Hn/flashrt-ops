@@ -32,7 +32,6 @@ import json
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import yaml
@@ -47,13 +46,9 @@ RESTORE_SH = Path.home() / "yuqiz" / "init" / "restore_pose.sh"
 GROUP_ORDER = ("left_arm", "right_arm", "head", "torso", "grippers")
 
 
-def now_iso():
-    return time.strftime("%Y-%m-%dT%H:%M:%S")
-
-
 def load_lib():
     if not POSES.is_file():
-        return {"schema": 1, "updated": now_iso(), "poses": {}}
+        return {"schema": 1, "poses": {}}
     data = yaml.safe_load(POSES.read_text(encoding="utf-8")) or {}
     data.setdefault("schema", 1)
     data.setdefault("poses", {})
@@ -61,7 +56,6 @@ def load_lib():
 
 
 def save_lib(data):
-    data["updated"] = now_iso()
     tmp = POSES.with_suffix(".yaml.tmp")
     tmp.write_text(
         yaml.safe_dump(data, allow_unicode=True, sort_keys=False,
@@ -145,7 +139,11 @@ def main():
         if rows is None:
             return 1
         old = "（覆盖）" if args.name in data["poses"] else "（新建）"
-        data["poses"][args.name] = rows_to_dict(rows)
+        section = rows_to_dict(rows)
+        prev_use = data["poses"].get(args.name, {}).get("use")
+        if prev_use:
+            section = {"use": prev_use, **section}   # 覆盖快照时保留用途标注
+        data["poses"][args.name] = section
         save_lib(data)
         print(f"已保存 {args.name}{old} → {POSES}")
         for g, v in rows:
@@ -162,7 +160,8 @@ def main():
                                  sort_keys=False, default_flow_style=None))
             return 0
         for name, d in sorted(poses.items()):
-            print(f"{name:24s} torso={d['torso'][0]:+.3f}m  "
+            print(f"{name:24s} use={'/'.join(d.get('use', ['全量'])):28s} "
+                  f"torso={d['torso'][0]:+.3f}m  "
                   f"右臂j1={d['right_arm'][0]:+.3f}  "
                   f"爪=[{d['grippers'][0]:.3f},{d['grippers'][1]:.3f}]")
         return 0
@@ -171,7 +170,8 @@ def main():
         if args.name not in data["poses"]:
             print(f"没有 {args.name}（现有：{', '.join(sorted(data['poses']))}）", file=sys.stderr)
             return 6
-        rows = dict_to_rows(data["poses"][args.name])
+        pose = data["poses"][args.name]
+        rows = dict_to_rows(pose)
         out = Path(args.out) if getattr(args, "out", None) else Path(f"/tmp/pose_{args.name}.json")
         out.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
         if args.cmd == "extract":
@@ -180,14 +180,31 @@ def main():
         if not RESTORE_SH.is_file():
             print(f"找不到 {RESTORE_SH}", file=sys.stderr)
             return 5
-        cmd = [str(RESTORE_SH)]
-        if args.dry_run:
-            cmd += ["--dry-run"]            # restore_pose.sh 只认首位
+
+        # 恢复组决策：--group 显式指定 > 姿态自带的 use 标注 > 全量
+        # 注意 restore_pose.sh 的 --group 一次只收一组，多组按 use 顺序逐组调用
         if args.group:
-            cmd += ["--group", args.group]
-        cmd += [str(out)]
-        print("+", " ".join(cmd))
-        return subprocess.call(cmd)
+            group_plan = [args.group]
+        elif pose.get("use"):
+            group_plan = list(pose["use"])
+        else:
+            group_plan = [None]   # 不带 --group = 全量恢复（含爪）
+
+        print(f"恢复 {args.name}，组序：{' → '.join(g or '全量' for g in group_plan)}"
+              + ("（dry-run）" if args.dry_run else ""))
+        for g in group_plan:
+            cmd = [str(RESTORE_SH)]
+            if args.dry_run:
+                cmd += ["--dry-run"]        # restore_pose.sh 只认首位
+            if g:
+                cmd += ["--group", g]
+            cmd += [str(out)]
+            print("+", " ".join(cmd), flush=True)
+            rc = subprocess.call(cmd)
+            if rc != 0:
+                print(f"✗ {g or '全量'} 恢复失败（rc={rc}），后续组中止", file=sys.stderr)
+                return rc
+        return 0
 
 
 if __name__ == "__main__":
