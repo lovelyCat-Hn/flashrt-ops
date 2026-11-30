@@ -145,6 +145,35 @@ def plan(motion, cur, dist, tcp_speed, common_dir, move_vec=None):
     return table, dt, j_step_max, z_err_max, dirs
 
 
+def stream_table(robot, table, dt):
+    """30Hz 单流下发 14 关节采样表（R1×fr1：每拍 1 点 tfs=dt）。返回 rc。"""
+    nxt = time.perf_counter()
+    for i in range(len(table)):
+        traj = Trajectory()
+        traj.joint_names = ARM_NAMES
+        p = TrajectoryPoint()
+        p.time_from_start_second = round(dt, 6)
+        vec = []
+        for v in table[i]:
+            c = JointCommand()
+            c.position = float(v)
+            c.velocity = c.acceleration = c.effort = 0.0
+            vec.append(c)
+        p.joint_command_vec = vec            # getter 返副本：整体赋值
+        traj.points = [p]
+        st = robot.set_joint_commands_batch(traj)
+        if st is not None and getattr(st, "value", 0) != 0:
+            print(f"\n⚠ batch@i={i} → {st}，停发")
+            return 4
+        nxt += DT
+        slp = nxt - time.perf_counter()
+        if slp > 0:
+            time.sleep(slp)
+        else:                                 # 迟到不追发，重锚节拍
+            nxt = time.perf_counter()
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="双臂真·同步恒高直线回撤（共享时间轴单流）")
     ap.add_argument("--distance", type=float, default=0.10, help="总回撤距离 m（默认 0.10）")
@@ -197,33 +226,11 @@ def main():
                   "确认退出槽道无遮挡、急停可及后回车…")
 
         print("\n下发中…")
-        period = DT
-        nxt = time.perf_counter()
-        for i in range(n):
-            traj = Trajectory()
-            traj.joint_names = ARM_NAMES
-            p = TrajectoryPoint()
-            p.time_from_start_second = round(dt, 6)
-            vec = []
-            for v in table[i]:
-                c = JointCommand()
-                c.position = float(v)
-                c.velocity = c.acceleration = c.effort = 0.0
-                vec.append(c)
-            p.joint_command_vec = vec            # getter 返副本：整体赋值
-            traj.points = [p]
-            st = robot.set_joint_commands_batch(traj)
-            if st is not None and getattr(st, "value", 0) != 0:
-                print(f"\n⚠ batch@i={i} → {st}，停发")
-                return 4
-            nxt += period
-            slp = nxt - time.perf_counter()
-            if slp > 0:
-                time.sleep(slp)
-            else:                                 # 迟到不追发，重锚节拍
-                nxt = time.perf_counter()
+        rc = stream_table(robot, table, dt)
 
         time.sleep(0.5)                           # 末点走完
+        if rc:
+            return rc
         fin = {c: read_ee(motion, c) for c in CHAINS}
         print("\n完成。末端终位：")
         ok = True
