@@ -165,8 +165,26 @@ def stream_table(robot, table, dt, grip=None):
                     print(f"✗ {ctrl} start 失败：{st}", file=sys.stderr)
                     return 6
             grip_started = True
+        if grip is not None:
+            # 爪走 set_joint_commands 组接口（双爪一包 groups=命令序，推理线
+            # send_grip_joint 同款 P6j 已验；批 Trajectory 混组=INVALID_INPUT
+            # 实证 12-01）——tfs 与臂同参=同一时间轴同步
+            w, gs, ge = grip
+            wv = w(time.perf_counter() - t0) if callable(w) else float(w)
+            grip_cmds = []
+            for _ in GRIP_NAMES:
+                c = JointCommand()
+                c.position = wv
+                c.velocity = float(gs)
+                c.effort = float(ge)
+                grip_cmds.append(c)
+            stg = robot.set_joint_commands(grip_cmds, joint_groups=list(GRIP_NAMES),
+                                           time_from_start_s=round(dt, 6))
+            if stg is not None and getattr(stg, "value", 0) != 0:
+                print(f"\n⚠ 爪下发@i={i} → {stg}，停发")
+                return 4
         traj = Trajectory()
-        traj.joint_names = ARM_NAMES + (GRIP_NAMES if grip is not None else [])
+        traj.joint_names = ARM_NAMES
         p = TrajectoryPoint()
         p.time_from_start_second = round(dt, 6)
         vec = []
@@ -175,15 +193,6 @@ def stream_table(robot, table, dt, grip=None):
             c.position = float(v)
             c.velocity = c.acceleration = c.effort = 0.0
             vec.append(c)
-        if grip is not None:
-            w, gs, ge = grip
-            wv = w(time.perf_counter() - t0) if callable(w) else float(w)
-            for _ in GRIP_NAMES:
-                c = JointCommand()
-                c.position = wv
-                c.velocity = float(gs)
-                c.effort = float(ge)
-                vec.append(c)
         p.joint_command_vec = vec            # getter 返副本：整体赋值
         traj.points = [p]
         st = robot.set_joint_commands_batch(traj)

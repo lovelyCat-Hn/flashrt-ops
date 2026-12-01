@@ -36,22 +36,19 @@ DEFAULT_EFFORT = 10.0            # 夹持力上限（同事同款）
 
 
 def send_width(robot, width, speed, effort):
-    traj = Trajectory()
-    traj.joint_names = list(GRIP_NAMES)
-    p = TrajectoryPoint()
-    p.time_from_start_second = round(1.0 / HZ, 6)
-    vec = []
+    # 爪走 set_joint_commands 组接口（双爪一包，推理线 send_grip_joint 同款；
+    # 批 Trajectory 混组=INVALID_INPUT 实证 12-01）
+    cmds = []
     for _ in GRIP_NAMES:
         c = JointCommand()
         c.position = float(width)
         c.velocity = float(speed)
         c.effort = float(effort)
-        vec.append(c)
-    p.joint_command_vec = vec            # getter 返副本：整体赋值
-    traj.points = [p]
-    st = robot.set_joint_commands_batch(traj)
+        cmds.append(c)
+    st = robot.set_joint_commands(cmds, joint_groups=list(GRIP_NAMES),
+                                  time_from_start_s=round(1.0 / HZ, 6))
     if st is not None and getattr(st, "value", 0) != 0:
-        raise RuntimeError(f"爪 batch 下发失败：{st}")
+        raise RuntimeError(f"爪下发失败：{st}")
 
 
 def run(robot, motion, *, target=W_MIN, speed=0.005, hold=5.0, effort=DEFAULT_EFFORT,
