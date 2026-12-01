@@ -14,6 +14,7 @@ mirror：yaw_动 = −yaw_基准（关于机器人正前方镜像，旧版）。
 用法（PYTHONPATH=/data/galbot/lib flash_pyrt311）：
   python align_yaw.py --dry-run   # 打印两爪朝向/基准/旋转方案
   python align_yaw.py             # 执行（回车确认）
+也可被 pose_prep.py 链式调用（run()，共用同一 SDK 会话）。
 """
 from __future__ import annotations
 
@@ -76,25 +77,11 @@ def norm180(a):
     return a
 
 
-def main():
-    ap = argparse.ArgumentParser(description="朝向对齐：镜像（面对称）/ 中心对称两种模式")
-    ap.add_argument("--mode", choices=["match", "axis", "mirror", "central"], default="match",
-                    help="match= 动爪对齐到基准爪当前朝向（一轮，默认）；"
-                         "axis= 两爪都转到⊥两末端连线（严格轴对称，需两轮）；"
-                         "mirror= yaw_动=−yaw_基准（关于机器人正前方镜像）；"
-                         "central= yaw_动=yaw_基准+180°（朝向向量相反）")
-    ap.add_argument("--samples", type=int, default=30, help="插值点数（默认 30=1s @30Hz）")
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--yes", action="store_true")
-    args = ap.parse_args()
-    n = max(2, args.samples)
-
-    ref_joints = yaml.safe_load(POSES.read_text(encoding="utf-8"))["poses"][REF_POSE]
-
-    robot, motion = GalbotRobot(), GalbotMotion()
+def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False):
+    """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。"""
+    n = max(2, samples)
     try:
-        if not robot.init(set()) or not motion.init():
-            print("✗ init 失败"); return 2
+        ref_joints = yaml.safe_load(POSES.read_text(encoding="utf-8"))["poses"][REF_POSE]
         time.sleep(1)
 
         ee, yaws, elevs, errs = {}, {}, {}, {}
@@ -112,7 +99,7 @@ def main():
 
         theta = perp = None
         dev = None
-        if args.mode == "axis":
+        if mode == "axis":
             dxy = ee["left_arm"][0:2] - ee["right_arm"][0:2]
             if float(np.linalg.norm(dxy)) < 0.10:
                 print("✗ 两末端距离过近，连线轴无法定义", file=sys.stderr)
@@ -127,26 +114,26 @@ def main():
         else:
             fixed = min(errs, key=errs.get)               # 仰角误差小者冻结
         moving = "left_arm" if fixed == "right_arm" else "right_arm"
-        if args.mode == "match":
+        if mode == "match":
             target_yaw = norm180(yaws[fixed])            # 对齐到基准爪当前朝向
-        elif args.mode == "axis":
+        elif mode == "axis":
             # ⊥ 连线方向取与当前 yaw 最近的代表（避免 180° 翻转）
             alt = norm180(perp + 180.0)
             target_yaw = min((perp, alt), key=lambda t: abs(norm180(t - yaws[moving])))
-        elif args.mode == "mirror":
+        elif mode == "mirror":
             target_yaw = norm180(-yaws[fixed])
         else:
             target_yaw = norm180(yaws[fixed] + 180.0)   # 中心对称：向量严格相反
         delta = norm180(target_yaw - yaws[moving])
         # 大角度自转自动加密采样（~1°/点，30Hz 下腕速 ≈30°/s）
         n = max(n, int(abs(delta)) + 1)
-        if args.mode == "axis":
+        if mode == "axis":
             print(f"\n模式 = axis（对称轴=两末端连线 θ={theta:+.1f}°，⊥目标 {perp:+.1f}°）"
                   f"  基准爪 = {fixed}（⊥轴偏差 {dev[fixed]:+.2f}°，冻结）")
             print(f"动爪   = {moving}  ⊥轴偏差 {dev[moving]:+.2f}°"
                   f"  yaw {yaws[moving]:+.1f}° → {target_yaw:+.1f}°  原地自转 {delta:+.1f}°")
         else:
-            print(f"\n模式 = {args.mode}  基准爪 = {fixed}（yaw {yaws[fixed]:+.1f}°，冻结）")
+            print(f"\n模式 = {mode}  基准爪 = {fixed}（yaw {yaws[fixed]:+.1f}°，冻结）")
             print(f"动爪   = {moving}  yaw {yaws[moving]:+.1f}° → 目标 {target_yaw:+.1f}°"
                   f"  原地自转 {delta:+.1f}°")
 
@@ -160,20 +147,17 @@ def main():
         allq = robot.get_joint_positions(joint_names=names_all)
         fixed_q = allq[7:] if fixed == "left_arm" else allq[:7]
 
-        if args.dry_run:
+        if dry_run:
             print("dry-run：不运动。")
             return 0
-        if not args.yes:
+        if not yes:
             input(f"\n⚠ {moving} 将原地自转 {abs(delta):.1f}°（位置零位移）。确认后回车…")
 
-        q_prev, samples = {}, []
+        q_prev, samples_tab = {}, []
         pos_err_max, j_step_max = 0.0, 0.0
         for i in range(1, n + 1):
             t = i / n
             ang = math.radians(delta) * t
-            Rz = np.array([[math.cos(ang), -math.sin(ang), 0],
-                           [math.sin(ang),  math.cos(ang), 0],
-                           [0, 0, 1]])
             tgt = ee[moving].copy()
             qz = np.array([0.0, 0.0, math.sin(ang/2), math.cos(ang/2)])   # 绕世界 z 轴
             qq = quat_mul(qz, ee[moving][3:7])
@@ -198,8 +182,8 @@ def main():
             q_prev[moving] = q
             mv = [float(v) for v in q]
             fx = [float(v) for v in fixed_q]
-            samples.append(np.array([*mv, *fx]) if moving == "right_arm"
-                           else np.array([*fx, *mv]))
+            samples_tab.append(np.array([*mv, *fx]) if moving == "right_arm"
+                               else np.array([*fx, *mv]))
 
         print(f"规划完成：{n} 点 @30Hz（{n/30:.1f}s）  "
               f"位置漂移峰值 {pos_err_max*1000:.2f}mm  关节步峰值 {j_step_max*1000:.1f}mrad")
@@ -215,7 +199,7 @@ def main():
                 return 6
 
         print("下发中…")
-        rc = stream_table(robot, samples, 1.0 / HZ)
+        rc = stream_table(robot, samples_tab, 1.0 / HZ)
         if rc:
             return rc
         time.sleep(0.3)
@@ -232,6 +216,26 @@ def main():
     except Exception as exc:
         print(f"朝向对齐失败：{exc}", file=sys.stderr)
         return 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description="朝向对齐：match/axis/mirror/central 四模式")
+    ap.add_argument("--mode", choices=["match", "axis", "mirror", "central"], default="match",
+                    help="match= 动爪对齐到基准爪当前朝向（一轮，默认）；"
+                         "axis= 两爪都转到⊥两末端连线（严格轴对称，需两轮）；"
+                         "mirror= yaw_动=−yaw_基准（关于机器人正前方镜像）；"
+                         "central= yaw_动=yaw_基准+180°（朝向向量相反）")
+    ap.add_argument("--samples", type=int, default=30, help="插值点数（默认 30=1s @30Hz）")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--yes", action="store_true")
+    args = ap.parse_args()
+
+    robot, motion = GalbotRobot(), GalbotMotion()
+    try:
+        if not robot.init(set()) or not motion.init():
+            print("✗ init 失败"); return 2
+        return run(robot, motion, mode=args.mode, samples=args.samples,
+                   yes=args.yes, dry_run=args.dry_run)
     finally:
         robot.request_shutdown()
         robot.wait_for_shutdown()

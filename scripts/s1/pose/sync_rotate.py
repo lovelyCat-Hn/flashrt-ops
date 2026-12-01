@@ -53,20 +53,10 @@ def rot_z_xy(xy, center, ang):
                      center[1] + rel[0] * sa + rel[1] * ca])
 
 
-def main():
-    ap = argparse.ArgumentParser(description="双臂持棍式转身 + 两爪朝向同步靠齐 y 向水平（一步到位）")
-    ap.add_argument("--samples", type=int, default=45, help="插值点数下限（按最大转角自动加密 ~1°/点）")
-    ap.add_argument("--yaw-target", choices=["auto", "posy", "negy"], default="auto",
-                    help="朝向靠齐目标：auto=±y 中较近者（默认），posy=+90°，negy=−90°")
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--yes", action="store_true")
-    args = ap.parse_args()
-    n = max(2, args.samples)
-
-    robot, motion = GalbotRobot(), GalbotMotion()
+def run(robot, motion, *, samples=45, yaw_target="auto", yes=False, dry_run=False):
+    """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。"""
+    n = max(2, samples)
     try:
-        if not robot.init(set()) or not motion.init():
-            print("✗ init 失败"); return 2
         time.sleep(1)
 
         ee = {c: read_ee(motion, c) for c in ("right_arm", "left_arm")}
@@ -88,7 +78,7 @@ def main():
             elevs[c] = math.degrees(math.asin(max(-1.0, min(1.0, ay[2]))))
         cands = {"posy": 90.0, "negy": -90.0}
         psi_t = {c: (min(cands.values(), key=lambda t: abs(norm180(t - yaws[c])))
-                     if args.yaw_target == "auto" else cands[args.yaw_target])
+                     if yaw_target == "auto" else cands[yaw_target])
                  for c in ("right_arm", "left_arm")}
         d_yaw = {c: norm180(psi_t[c] - yaws[c]) for c in ("right_arm", "left_arm")}
 
@@ -107,8 +97,8 @@ def main():
               f"两爪开口轴与转身同进度同步转向 y 水平")
 
         n = max(n, int(max(abs(delta), max(abs(v) for v in d_yaw.values()))) + 1)
-        if abs(delta) < ANG_TOL and max(abs(v) for v in d_yaw.values()) < ANG_TOL \
-                and max(abs(v) for v in elevs.values()) < ANG_TOL:
+        if abs(delta) < ANG_TOL and max(abs(v) for v in d_yaw.values()) < ANG_TOL and \
+                max(abs(v) for v in elevs.values()) < ANG_TOL:
             print("已到位（转角/朝向/仰角均 <0.2°），无需动作。")
             return 0
 
@@ -165,11 +155,11 @@ def main():
               f"爪距形变峰值 {span_err_max*1000:.2f}mm  位置误差峰值 {pos_err_max*1000:.2f}mm  "
               f"关节步峰值 {j_step_max*1000:.1f}mrad")
 
-        if args.dry_run:
+        if dry_run:
             print("dry-run：不运动。")
             return 0
-        if not args.yes:
-            input(f"\n⚠ 双臂将同步完成：持棍转身 {delta:+.1f}° + 两爪腕部转向 y 水平"
+        if not yes:
+            input(f"\n⚠ 双臂将同步完成：持棍转身 {delta:+.1f}° + 两爪开口轴转向 y 水平"
                   f"（右 {d_yaw['right_arm']:+.1f}° / 左 {d_yaw['left_arm']:+.1f}°），"
                   "末端间距刚体不变。确认无遮挡、急停可及后回车…")
 
@@ -216,6 +206,23 @@ def main():
     except Exception as exc:
         print(f"同步转身失败：{exc}", file=sys.stderr)
         return 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description="双臂持棍式转身 + 两爪开口轴同步靠齐 y 向水平（一步到位）")
+    ap.add_argument("--samples", type=int, default=45, help="插值点数下限（按最大转角自动加密 ~1°/点）")
+    ap.add_argument("--yaw-target", choices=["auto", "posy", "negy"], default="auto",
+                    help="朝向靠齐目标：auto=±y 中较近者（默认），posy=+90°，negy=−90°")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--yes", action="store_true")
+    args = ap.parse_args()
+
+    robot, motion = GalbotRobot(), GalbotMotion()
+    try:
+        if not robot.init(set()) or not motion.init():
+            print("✗ init 失败"); return 2
+        return run(robot, motion, samples=args.samples, yaw_target=args.yaw_target,
+                   yes=args.yes, dry_run=args.dry_run)
     finally:
         robot.request_shutdown()
         robot.wait_for_shutdown()

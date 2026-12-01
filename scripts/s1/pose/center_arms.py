@@ -31,6 +31,67 @@ TOL = 0.004        # 对中容差 m（中点 |y| ≤ 4mm 视为已对中）
 MAX_OFFSET = 0.30  # 安全上限：偏移超过此值须 --yes 才执行
 
 
+def run(robot, motion, *, tol=TOL, tcp_speed=0.02, max_offset=MAX_OFFSET,
+        yes=False, dry_run=False):
+    """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。"""
+    try:
+        time.sleep(1)
+
+        ee = {c: read_ee(motion, c) for c in ("right_arm", "left_arm")}
+        for c in ee:
+            print(f"{c:9s} pos [{', '.join(f'{v:+.4f}' for v in ee[c][0:3])}]")
+        mid_y = (ee["right_arm"][1] + ee["left_arm"][1]) / 2.0
+        side = "偏左" if mid_y > 0 else "偏右" if mid_y < 0 else "正中"
+        print(f"\n连线中点横向偏移：{mid_y*1000:+.1f} mm（{side}）")
+
+        if abs(mid_y) <= tol:
+            print(f"已在容差内（≤{tol*1000:.0f}mm），无需对中。")
+            return 0
+        if abs(mid_y) > max_offset and not (yes or dry_run):
+            print(f"⚠ 偏移 {abs(mid_y)*1000:.0f}mm 超安全上限 {max_offset*1000:.0f}mm，"
+                  "确认现场后加 --yes 执行", file=sys.stderr)
+            return 3
+
+        dist = abs(mid_y)
+        move_vec = np.array([0.0, -1.0 if mid_y > 0 else 1.0, 0.0])
+        dur = dist / tcp_speed
+        print(f"方案：横向{'右移' if mid_y > 0 else '左移'} {dist*1000:.1f} mm，"
+              f"{dur:.1f}s（{tcp_speed} m/s），z 与爪间距保持不变")
+
+        if dry_run:
+            print("dry-run：不运动。")
+            return 0
+        if not yes:
+            input("确认急停可及后回车开始…")
+
+        t0 = time.monotonic()
+        table, dt, j_step_max, z_err_max, _ = plan(
+            motion, ee, dist, tcp_speed, common_dir=True, move_vec=move_vec)
+        print(f"规划完成：{len(table)} 点 / {len(table)*dt:.1f}s  "
+              f"关节步峰值 {j_step_max*1000:.1f}mrad  z 误差峰值 {z_err_max*1000:.2f}mm")
+
+        rc = stream_table(robot, table, dt)
+        if rc:
+            return rc
+        time.sleep(0.5)
+
+        fin = {c: read_ee(motion, c) for c in ("right_arm", "left_arm")}
+        fin_y = (fin["right_arm"][1] + fin["left_arm"][1]) / 2.0
+        dz = {c: (fin[c][2] - ee[c][2]) * 1000 for c in fin}
+        gap0 = float(np.linalg.norm(ee["right_arm"][0:3] - ee["left_arm"][0:3]))
+        gap1 = float(np.linalg.norm(fin["right_arm"][0:3] - fin["left_arm"][0:3]))
+        print(f"\n对中完成：最终偏移 {fin_y*1000:+.1f} mm（{'合格 ✓' if abs(fin_y) <= tol*2 else '⚠ 超差'}）")
+        print(f"  z 漂移 右 {dz['right_arm']:+.1f} / 左 {dz['left_arm']:+.1f} mm  "
+              f"爪间距变化 {(gap1-gap0)*1000:+.1f} mm")
+        return 0 if abs(fin_y) <= tol * 2 else 5
+    except KeyboardInterrupt:
+        print("\n已中断", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print(f"对中失败：{exc}", file=sys.stderr)
+        return 1
+
+
 def main():
     ap = argparse.ArgumentParser(description="双臂末端自动对中（横向刚体平移）")
     ap.add_argument("--tol", type=float, default=TOL, help=f"对中容差 m（默认 {TOL}）")
@@ -46,61 +107,8 @@ def main():
             print("✗ robot init 失败"); return 2
         if not motion.init():
             print("✗ motion init 失败（service_motion_plan 没跑？）"); return 2
-        time.sleep(1)
-
-        ee = {c: read_ee(motion, c) for c in ("right_arm", "left_arm")}
-        for c in ee:
-            print(f"{c:9s} pos [{', '.join(f'{v:+.4f}' for v in ee[c][0:3])}]")
-        mid_y = (ee["right_arm"][1] + ee["left_arm"][1]) / 2.0
-        side = "偏左" if mid_y > 0 else "偏右" if mid_y < 0 else "正中"
-        print(f"\n连线中点横向偏移：{mid_y*1000:+.1f} mm（{side}）")
-
-        if abs(mid_y) <= args.tol:
-            print(f"已在容差内（≤{args.tol*1000:.0f}mm），无需对中。")
-            return 0
-        if abs(mid_y) > args.max_offset and not (args.yes or args.dry_run):
-            print(f"⚠ 偏移 {abs(mid_y)*1000:.0f}mm 超安全上限 {args.max_offset*1000:.0f}mm，"
-                  "确认现场后加 --yes 执行", file=sys.stderr)
-            return 3
-
-        dist = abs(mid_y)
-        move_vec = np.array([0.0, -1.0 if mid_y > 0 else 1.0, 0.0])
-        dur = dist / args.tcp_speed
-        print(f"方案：横向{'右移' if mid_y > 0 else '左移'} {dist*1000:.1f} mm，"
-              f"{dur:.1f}s（{args.tcp_speed} m/s），z 与爪间距保持不变")
-
-        if args.dry_run:
-            print("dry-run：不运动。")
-            return 0
-        if not args.yes:
-            input("确认急停可及后回车开始…")
-
-        t0 = time.monotonic()
-        table, dt, j_step_max, z_err_max, _ = plan(
-            motion, ee, dist, args.tcp_speed, common_dir=True, move_vec=move_vec)
-        print(f"规划完成：{len(table)} 点 / {len(table)*dt:.1f}s  "
-              f"关节步峰值 {j_step_max*1000:.1f}mrad  z 误差峰值 {z_err_max*1000:.2f}mm")
-
-        rc = stream_table(robot, table, dt)
-        if rc:
-            return rc
-        time.sleep(0.5)
-
-        fin = {c: read_ee(motion, c) for c in ("right_arm", "left_arm")}
-        fin_y = (fin["right_arm"][1] + fin["left_arm"][1]) / 2.0
-        dz = {c: (fin[c][2] - ee[c][2]) * 1000 for c in fin}
-        gap0 = float(np.linalg.norm(ee["right_arm"][0:3] - ee["left_arm"][0:3]))
-        gap1 = float(np.linalg.norm(fin["right_arm"][0:3] - fin["left_arm"][0:3]))
-        print(f"\n对中完成：最终偏移 {fin_y*1000:+.1f} mm（{'合格 ✓' if abs(fin_y) <= args.tol*2 else '⚠ 超差'}）")
-        print(f"  z 漂移 右 {dz['right_arm']:+.1f} / 左 {dz['left_arm']:+.1f} mm  "
-              f"爪间距变化 {(gap1-gap0)*1000:+.1f} mm")
-        return 0 if abs(fin_y) <= args.tol * 2 else 5
-    except KeyboardInterrupt:
-        print("\n已中断", file=sys.stderr)
-        return 130
-    except Exception as exc:
-        print(f"对中失败：{exc}", file=sys.stderr)
-        return 1
+        return run(robot, motion, tol=args.tol, tcp_speed=args.tcp_speed,
+                   max_offset=args.max_offset, yes=args.yes, dry_run=args.dry_run)
     finally:
         robot.request_shutdown()
         robot.wait_for_shutdown()
