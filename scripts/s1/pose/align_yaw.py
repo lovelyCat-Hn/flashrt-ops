@@ -1,12 +1,18 @@
-"""第一步·朝向镜像对齐：误差小的爪冻结，误差大的爪原地自转，
-使其水平朝向（yaw）与基准爪镜像对称（yaw_动 = −yaw_基准）。
+"""第一步·朝向对称对齐（2026-12-01 草稿图定稿）：对称轴 = 两夹爪末端
+连线本身（轴线端点即两爪），不是机器人正前方中线。
+
+axis 模式（默认）：两爪朝向各自转到与连线垂直——两爪朝向彼此平行、
+同倾角，构型关于连线轴严格对称（草图形态）；同时消除件两端的拧劲
+（两爪相对连线的偏差角归一到同侧）。
+mirror 模式：yaw_动 = −yaw_基准，关于机器人正前方镜像（旧版行为）。
 
 - 位置全程锁死（零平移、零 z 位移），只绕自身竖直轴转 yaw；
 - 仰角在 yaw 旋转下不变（R_z 不改 z 分量）——本步不修仰角差；
-- 基准爪选择：仰角误差（vs pick_1_warm）最小者，全程冻结。
+- 基准爪选择：axis 按与 ⊥ 连线方向的偏差最小者冻结；
+  mirror/central 按仰角误差（vs pick_1_warm）最小者冻结。
 
 用法（PYTHONPATH=/data/galbot/lib flash_pyrt311）：
-  python align_yaw.py --dry-run   # 打印两爪 yaw 与旋转方案
+  python align_yaw.py --dry-run   # 打印连线轴角/两爪偏差/旋转方案
   python align_yaw.py             # 执行（回车确认）
 """
 from __future__ import annotations
@@ -72,9 +78,10 @@ def norm180(a):
 
 def main():
     ap = argparse.ArgumentParser(description="朝向对齐：镜像（面对称）/ 中心对称两种模式")
-    ap.add_argument("--mode", choices=["mirror", "central"], default="mirror",
-                    help="mirror= yaw_动=−yaw_基准（面对称，warm 同款）；"
-                         "central= yaw_动=yaw_基准+180°（中心对称，朝向向量相反）")
+    ap.add_argument("--mode", choices=["axis", "mirror", "central"], default="axis",
+                    help="axis= 两爪朝向⊥两末端连线（关于连线轴对称，默认）；"
+                         "mirror= yaw_动=−yaw_基准（关于机器人正前方镜像）；"
+                         "central= yaw_动=yaw_基准+180°（朝向向量相反）")
     ap.add_argument("--samples", type=int, default=30, help="插值点数（默认 30=1s @30Hz）")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", action="store_true")
@@ -102,18 +109,43 @@ def main():
             print(f"{c:9s} yaw={yaws[c]:+.1f}°  仰角={elevs[c]:+.1f}°（误差 {errs[c]:+.1f}°）  "
                   f"pos [{', '.join(f'{v:+.4f}' for v in ee[c][0:3])}]")
 
-        fixed = min(errs, key=errs.get)
+        theta = perp = None
+        dev = None
+        if args.mode == "axis":
+            dxy = ee["left_arm"][0:2] - ee["right_arm"][0:2]
+            if float(np.linalg.norm(dxy)) < 0.10:
+                print("✗ 两末端距离过近，连线轴无法定义", file=sys.stderr)
+                return 3
+            theta = math.degrees(math.atan2(float(dxy[1]), float(dxy[0])))
+            perp = norm180(theta - 90.0)
+            dev = {}   # 各爪朝向相对 ⊥ 连线方向的偏差（折到 ±90°，带符号）
+            for c in ("right_arm", "left_arm"):
+                d = norm180(yaws[c] - perp)
+                dev[c] = norm180(d - 180.0) if abs(d) > 90 else d
+            fixed = min(dev, key=lambda c: abs(dev[c]))   # 偏差小者冻结
+        else:
+            fixed = min(errs, key=errs.get)               # 仰角误差小者冻结
         moving = "left_arm" if fixed == "right_arm" else "right_arm"
-        if args.mode == "mirror":
+        if args.mode == "axis":
+            # ⊥ 连线方向取与当前 yaw 最近的代表（避免 180° 翻转）
+            alt = norm180(perp + 180.0)
+            target_yaw = min((perp, alt), key=lambda t: abs(norm180(t - yaws[moving])))
+        elif args.mode == "mirror":
             target_yaw = norm180(-yaws[fixed])
         else:
             target_yaw = norm180(yaws[fixed] + 180.0)   # 中心对称：向量严格相反
         delta = norm180(target_yaw - yaws[moving])
         # 大角度自转自动加密采样（~1°/点，30Hz 下腕速 ≈30°/s）
         n = max(n, int(abs(delta)) + 1)
-        print(f"\n模式 = {args.mode}  基准爪 = {fixed}（yaw {yaws[fixed]:+.1f}°，冻结）")
-        print(f"动爪   = {moving}  yaw {yaws[moving]:+.1f}° → 目标 {target_yaw:+.1f}°"
-              f"  原地自转 {delta:+.1f}°")
+        if args.mode == "axis":
+            print(f"\n模式 = axis（对称轴=两末端连线 θ={theta:+.1f}°，⊥目标 {perp:+.1f}°）"
+                  f"  基准爪 = {fixed}（⊥轴偏差 {dev[fixed]:+.2f}°，冻结）")
+            print(f"动爪   = {moving}  ⊥轴偏差 {dev[moving]:+.2f}°"
+                  f"  yaw {yaws[moving]:+.1f}° → {target_yaw:+.1f}°  原地自转 {delta:+.1f}°")
+        else:
+            print(f"\n模式 = {args.mode}  基准爪 = {fixed}（yaw {yaws[fixed]:+.1f}°，冻结）")
+            print(f"动爪   = {moving}  yaw {yaws[moving]:+.1f}° → 目标 {target_yaw:+.1f}°"
+                  f"  原地自转 {delta:+.1f}°")
 
         if abs(delta) < 0.5:
             print("已对齐（<0.5°），无需动作。")
