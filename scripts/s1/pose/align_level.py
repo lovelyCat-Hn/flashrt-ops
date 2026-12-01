@@ -176,7 +176,7 @@ def main():
               math.asin(max(-1, min(1, h_rot["left_arm"][2])))) / 2.0
         phi = 0.0
         if abs(hx) > 0.05:
-            phi = math.radians(-math.degrees(ez) / math.degrees(hx))
+            phi = -ez / hx          # ez(rad)/方向余弦(无量纲)——绕 y 转.phi 仰角变化≈φ·hx
             phi = max(-0.5, min(0.5, phi))
         q_r2 = axis_angle_quat(YAXIS, phi)
         q_total = quat_mul(q_r2, r1)   # 先 R1 件轴对 y，再 R2 调平均仰角
