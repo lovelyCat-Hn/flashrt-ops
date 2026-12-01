@@ -36,6 +36,17 @@ POS_TOL = 0.002       # 位置锁死判据 m
 JOINT_STEP_CAP = 0.05
 
 
+def quat_mul(qa, qb):
+    """四元数积（先施 qb，再施 qa），(x,y,z,w) 约定。"""
+    xa, ya, za, wa = qa
+    xb, yb, zb, wb = qb
+    return np.array([
+        wa*xb + xa*wb + ya*zb - za*yb,
+        wa*yb - xa*zb + ya*wb + za*xb,
+        wa*zb + xa*yb - ya*xb + za*wb,
+        wa*wb - xa*xb - ya*yb - za*zb])
+
+
 def quat_to_R(q):
     x, y, z, w = q
     n = math.sqrt(x*x + y*y + z*z + w*w)
@@ -121,7 +132,8 @@ def main():
                            [math.sin(ang),  math.cos(ang), 0],
                            [0, 0, 1]])
             tgt = ee[moving].copy()
-            qq = Rz @ ee[moving][3:7]
+            qz = np.array([0.0, 0.0, math.sin(ang/2), math.cos(ang/2)])   # 绕世界 z 轴
+            qq = quat_mul(qz, ee[moving][3:7])
             tgt[3:7] = qq / np.linalg.norm(qq)
             q, errm = ik_with_retry(motion, moving, tgt, q_prev.get(moving))
             if q is None:
