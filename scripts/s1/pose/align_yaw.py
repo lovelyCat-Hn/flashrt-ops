@@ -1,18 +1,18 @@
-"""第一步·朝向对称对齐（2026-12-01 草稿图定稿）：对称轴 = 两夹爪末端
-连线本身（轴线端点即两爪），不是机器人正前方中线。
+"""第一步·朝向对齐（2026-12-01 定稿）：转误差大的爪去对齐误差小的爪，
+一轮完成。基准爪 = 仰角误差（vs pick_1_warm，即"水平误差"）最小者，
+全程冻结；动爪原地自转（位置零位移）到目标朝向。
 
-axis 模式（默认）：两爪朝向各自转到与连线垂直——两爪朝向彼此平行、
-同倾角，构型关于连线轴严格对称（草图形态）；同时消除件两端的拧劲
-（两爪相对连线的偏差角归一到同侧）。
-mirror 模式：yaw_动 = −yaw_基准，关于机器人正前方镜像（旧版行为）。
+match（默认）：目标 = 基准爪当前朝向——一轮转完两爪朝向平行、件两端
+零拧劲；两爪共同朝向保留基准爪的既有偏差（对件轴不严格垂直）。
+axis：两爪都转到 ⊥ 两末端连线（严格关于连线轴对称，需两轮各自修）。
+mirror：yaw_动 = −yaw_基准（关于机器人正前方镜像，旧版）。
 
 - 位置全程锁死（零平移、零 z 位移），只绕自身竖直轴转 yaw；
 - 仰角在 yaw 旋转下不变（R_z 不改 z 分量）——本步不修仰角差；
-- 基准爪选择：axis 按与 ⊥ 连线方向的偏差最小者冻结；
-  mirror/central 按仰角误差（vs pick_1_warm）最小者冻结。
+- 基准爪：match/mirror/central 按仰角误差最小者；axis 按 ⊥ 轴偏差最小者。
 
 用法（PYTHONPATH=/data/galbot/lib flash_pyrt311）：
-  python align_yaw.py --dry-run   # 打印连线轴角/两爪偏差/旋转方案
+  python align_yaw.py --dry-run   # 打印两爪朝向/基准/旋转方案
   python align_yaw.py             # 执行（回车确认）
 """
 from __future__ import annotations
@@ -78,8 +78,9 @@ def norm180(a):
 
 def main():
     ap = argparse.ArgumentParser(description="朝向对齐：镜像（面对称）/ 中心对称两种模式")
-    ap.add_argument("--mode", choices=["axis", "mirror", "central"], default="axis",
-                    help="axis= 两爪朝向⊥两末端连线（关于连线轴对称，默认）；"
+    ap.add_argument("--mode", choices=["match", "axis", "mirror", "central"], default="match",
+                    help="match= 动爪对齐到基准爪当前朝向（一轮，默认）；"
+                         "axis= 两爪都转到⊥两末端连线（严格轴对称，需两轮）；"
                          "mirror= yaw_动=−yaw_基准（关于机器人正前方镜像）；"
                          "central= yaw_动=yaw_基准+180°（朝向向量相反）")
     ap.add_argument("--samples", type=int, default=30, help="插值点数（默认 30=1s @30Hz）")
@@ -126,7 +127,9 @@ def main():
         else:
             fixed = min(errs, key=errs.get)               # 仰角误差小者冻结
         moving = "left_arm" if fixed == "right_arm" else "right_arm"
-        if args.mode == "axis":
+        if args.mode == "match":
+            target_yaw = norm180(yaws[fixed])            # 对齐到基准爪当前朝向
+        elif args.mode == "axis":
             # ⊥ 连线方向取与当前 yaw 最近的代表（避免 180° 翻转）
             alt = norm180(perp + 180.0)
             target_yaw = min((perp, alt), key=lambda t: abs(norm180(t - yaws[moving])))
