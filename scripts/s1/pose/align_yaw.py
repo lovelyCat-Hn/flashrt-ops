@@ -158,8 +158,24 @@ def main():
             samples.append(np.array([*mv, *fx]) if moving == "right_arm"
                            else np.array([*fx, *mv]))
 
-        print(f"下发完成：{n} 点 @30Hz（{n/30:.1f}s）  "
+        print(f"规划完成：{n} 点 @30Hz（{n/30:.1f}s）  "
               f"位置漂移峰值 {pos_err_max*1000:.2f}mm  关节步峰值 {j_step_max*1000:.1f}mrad")
+
+        # 使能两臂 PVT 控制器（未 start 时指令被受理但不执行）
+        for c in ("right_arm", "left_arm"):
+            st_a = robot.acquire_controller(f"{c}_pvt_ctrl")
+            st_s = robot.start_controller(c)
+            print(f"[ctrl] {c}: acquire={st_a} start={st_s}")
+            if st_s != gm.ControlStatus.SUCCESS:
+                print(f"✗ {c} start 失败，中止（可跑 mission/probe_ctrl_state.py 诊断）",
+                      file=sys.stderr)
+                return 6
+
+        print("下发中…")
+        rc = stream_table(robot, samples, 1.0 / HZ)
+        if rc:
+            return rc
+        time.sleep(0.3)
         time.sleep(0.3)
         fin = read_ee(motion, moving)
         fin_yaw, _ = yaw_elev(fin[3:7])
