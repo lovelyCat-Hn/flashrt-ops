@@ -32,8 +32,9 @@ MAX_OFFSET = 0.30  # 安全上限：偏移超过此值须 --yes 才执行
 
 
 def run(robot, motion, *, tol=TOL, tcp_speed=0.02, max_offset=MAX_OFFSET,
-        yes=False, dry_run=False):
-    """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。"""
+        yes=False, dry_run=False, grip=None):
+    """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
+    grip=(width, speed, effort) 时运动全程双爪按该宽度同批下发（保持挤压防滑）。"""
     try:
         time.sleep(1)
 
@@ -70,7 +71,7 @@ def run(robot, motion, *, tol=TOL, tcp_speed=0.02, max_offset=MAX_OFFSET,
         print(f"规划完成：{len(table)} 点 / {len(table)*dt:.1f}s  "
               f"关节步峰值 {j_step_max*1000:.1f}mrad  z 误差峰值 {z_err_max*1000:.2f}mm")
 
-        rc = stream_table(robot, table, dt)
+        rc = stream_table(robot, table, dt, grip=grip)
         if rc:
             return rc
         time.sleep(0.5)

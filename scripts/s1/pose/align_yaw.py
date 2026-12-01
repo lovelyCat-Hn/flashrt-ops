@@ -77,8 +77,9 @@ def norm180(a):
     return a
 
 
-def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False):
-    """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。"""
+def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, grip=None):
+    """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
+    grip=(width, speed, effort) 时运动全程双爪按该宽度同批下发（保持挤压防滑）。"""
     n = max(2, samples)
     try:
         ref_joints = yaml.safe_load(POSES.read_text(encoding="utf-8"))["poses"][REF_POSE]
@@ -199,7 +200,7 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False):
                 return 6
 
         print("下发中…")
-        rc = stream_table(robot, samples_tab, 1.0 / HZ)
+        rc = stream_table(robot, samples_tab, 1.0 / HZ, grip=grip)
         if rc:
             return rc
         time.sleep(0.3)

@@ -53,8 +53,9 @@ def rot_z_xy(xy, center, ang):
                      center[1] + rel[0] * sa + rel[1] * ca])
 
 
-def run(robot, motion, *, samples=45, yaw_target="auto", yes=False, dry_run=False):
-    """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。"""
+def run(robot, motion, *, samples=45, yaw_target="auto", yes=False, dry_run=False, grip=None):
+    """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
+    grip=(width, speed, effort) 时运动全程双爪按该宽度同批下发（保持挤压防滑）。"""
     n = max(2, samples)
     try:
         time.sleep(1)
@@ -173,7 +174,7 @@ def run(robot, motion, *, samples=45, yaw_target="auto", yes=False, dry_run=Fals
                 return 6
 
         print("下发中…")
-        rc = stream_table(robot, samples, 1.0 / HZ)
+        rc = stream_table(robot, samples, 1.0 / HZ, grip=grip)
         if rc:
             return rc
         time.sleep(0.5)

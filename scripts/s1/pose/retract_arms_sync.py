@@ -145,12 +145,28 @@ def plan(motion, cur, dist, tcp_speed, common_dir, move_vec=None):
     return table, dt, j_step_max, z_err_max, dirs
 
 
-def stream_table(robot, table, dt):
-    """30Hz 单流下发 14 关节采样表（R1×fr1：每拍 1 点 tfs=dt）。返回 rc。"""
+GRIP_NAMES = ["right_gripper", "left_gripper"]
+
+
+def stream_table(robot, table, dt, grip=None):
+    """30Hz 单流下发 14 关节采样表（R1×fr1：每拍 1 点 tfs=dt）。返回 rc。
+    grip=(width, speed, effort) 时每拍附带双爪关节（pyi：爪关节 position=
+    宽度 m、velocity=速度帽、effort=夹持力上限，三字段均生效）；width 可传
+    callable(t_s) 按拍计算。首次下发前自动 acquire+start 双爪控制器。"""
     nxt = time.perf_counter()
+    t0 = nxt
+    grip_started = False
     for i in range(len(table)):
+        if grip is not None and not grip_started:
+            for ctrl in ("right_gripper_ctrl", "left_gripper_ctrl"):
+                robot.acquire_controller(ctrl)
+                st = robot.start_controller(ctrl.replace("_ctrl", ""))
+                if st is not None and getattr(st, "value", 0) != 0:
+                    print(f"✗ {ctrl} start 失败：{st}", file=sys.stderr)
+                    return 6
+            grip_started = True
         traj = Trajectory()
-        traj.joint_names = ARM_NAMES
+        traj.joint_names = ARM_NAMES + (GRIP_NAMES if grip is not None else [])
         p = TrajectoryPoint()
         p.time_from_start_second = round(dt, 6)
         vec = []
@@ -159,6 +175,15 @@ def stream_table(robot, table, dt):
             c.position = float(v)
             c.velocity = c.acceleration = c.effort = 0.0
             vec.append(c)
+        if grip is not None:
+            w, gs, ge = grip
+            wv = w(time.perf_counter() - t0) if callable(w) else float(w)
+            for _ in GRIP_NAMES:
+                c = JointCommand()
+                c.position = wv
+                c.velocity = float(gs)
+                c.effort = float(ge)
+                vec.append(c)
         p.joint_command_vec = vec            # getter 返副本：整体赋值
         traj.points = [p]
         st = robot.set_joint_commands_batch(traj)

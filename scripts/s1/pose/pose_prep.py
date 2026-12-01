@@ -1,15 +1,16 @@
-"""一键姿态准备流（2026-12-01）：单 SDK 会话串联三阶段，中途零停顿——
+"""一键姿态准备流（2026-12-01）：单 SDK 会话串联四阶段，中途零停顿——
   ① align_yaw.run    第一步·朝向对齐（match：冻水平误差小的爪，另一爪对齐它）
   ② sync_rotate.run  第二步·持棍转身 θ→90° + 开口轴同步靠齐 y 向水平
   ③ center_arms.run  对中（两末端中点 y → 0，对齐机器人中线）
+  ④ grip_close.run   夹爪持续闭合（防钣金件下滑，到目标宽度后保持施压）
 SDK 只 init/shutdown 一次（不每阶段重启解释器）；姿态全实时读取现算；
 任一阶段 rc≠0 立即停链，不带着坏状态继续。restore 不含在内——需要可
 重复起点时先手动复位再跑本工具。
 
 用法（PYTHONPATH=/data/galbot/lib flash_pyrt311）：
-  python pose_prep.py --dry-run      # 三阶段依次干跑（零运动，看各段方案）
+  python pose_prep.py --dry-run      # 四阶段依次干跑（零运动，看各段方案）
   python pose_prep.py                # 一次确认后全链自动执行
-  python pose_prep.py --skip-center  # 只跑 ①②（不做对中）
+  python pose_prep.py --skip-center  # 只跑 ①②（不做对中/闭合）
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ try:
     import align_yaw
     import sync_rotate
     import center_arms
+    import grip_close
 except ImportError as e:
     raise SystemExit(f"依赖缺失（galbot_sdk 或同目录工具）：{e}")
 
@@ -31,6 +33,7 @@ STAGES = [
     ("第一步·朝向对齐", align_yaw.run),
     ("第二步·转身+开口轴靠齐", sync_rotate.run),
     ("对中", center_arms.run),
+    ("夹爪持续闭合（防滑）", grip_close.run),
 ]
 
 
@@ -39,12 +42,25 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="三阶段依次干跑（零运动）")
     ap.add_argument("--yes", action="store_true", help="跳过开链确认")
     ap.add_argument("--skip-center", action="store_true", help="只跑 ①②，不对中")
+    ap.add_argument("--grip-width", type=float, default=None,
+                    help="①②③ 运动全程双爪宽度控制 m（如 0.03=按 3cm 挤住件防滑，"
+                         "与臂同一批指令持续下发）；不给=爪不受控")
+    ap.add_argument("--grip-speed", type=float, default=0.15, help="爪速度帽 m/s（默认 0.15）")
+    ap.add_argument("--grip-effort", type=float, default=10.0, help="爪夹持力上限（默认 10）")
     args = ap.parse_args()
+
+    grip = None
+    if args.grip_width is not None:
+        if not (0.007 <= args.grip_width <= 0.11):
+            print("✗ --grip-width 超出 S1 爪行程 0.007–0.11 m", file=sys.stderr)
+            return 3
+        grip = (args.grip_width, args.grip_speed, args.grip_effort)
 
     stages = STAGES[:2] if args.skip_center else STAGES
     if not args.yes and not args.dry_run:
-        input(f"⚠ 全链 {len(stages)} 阶段自动执行、中途不再确认。"
-              "确认无遮挡、急停可及后回车…")
+        input(f"⚠ 全链 {len(stages)} 阶段自动执行、中途不再确认"
+              + (f"（双爪全程按 {args.grip_width*1000:.0f}mm 挤压）" if grip else "")
+              + "。确认无遮挡、急停可及后回车…")
 
     robot, motion = GalbotRobot(), GalbotMotion()
     try:
@@ -55,7 +71,8 @@ def main():
 
         for title, fn in stages:
             print(f"\n{'=' * 52}\n== {title}\n{'=' * 52}", flush=True)
-            rc = fn(robot, motion, yes=True, dry_run=args.dry_run)
+            kw = {"grip": grip} if (grip is not None and fn is not grip_close.run) else {}
+            rc = fn(robot, motion, yes=True, dry_run=args.dry_run, **kw)
             if rc != 0:
                 print(f"\n✗ 阶段失败（rc={rc}）：{title}，停链不继续", file=sys.stderr)
                 return rc
