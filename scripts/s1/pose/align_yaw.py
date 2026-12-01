@@ -1,0 +1,171 @@
+"""第一步·朝向镜像对齐：误差小的爪冻结，误差大的爪原地自转，
+使其水平朝向（yaw）与基准爪镜像对称（yaw_动 = −yaw_基准）。
+
+- 位置全程锁死（零平移、零 z 位移），只绕自身竖直轴转 yaw；
+- 仰角在 yaw 旋转下不变（R_z 不改 z 分量）——本步不修仰角差；
+- 基准爪选择：仰角误差（vs pick_1_warm）最小者，全程冻结。
+
+用法（PYTHONPATH=/data/galbot/lib flash_pyrt311）：
+  python align_yaw.py --dry-run   # 打印两爪 yaw 与旋转方案
+  python align_yaw.py             # 执行（回车确认）
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import sys
+import time
+
+import numpy as np
+import yaml
+from pathlib import Path
+
+try:
+    import galbot_sdk.s1 as gm
+    from galbot_sdk.s1 import GalbotMotion, GalbotRobot
+    sys.path.insert(0, __file__.rsplit("/", 1)[0])
+    from align_level import ik_with_retry, read_ee
+    from retract_arms_sync import stream_table
+except ImportError as e:
+    raise SystemExit(f"依赖缺失（galbot_sdk 或同目录 align_level）：{e}")
+
+POSES = Path(__file__).resolve().parent / "poses.yaml"
+REF_POSE = "pick_1_warm"
+HZ = 30.0
+POS_TOL = 0.002       # 位置锁死判据 m
+JOINT_STEP_CAP = 0.05
+
+
+def quat_to_R(q):
+    x, y, z, w = q
+    n = math.sqrt(x*x + y*y + z*z + w*w)
+    x, y, z, w = x/n, y/n, z/n, w/n
+    return np.array([[1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)],
+                     [2*(x*y+z*w),   1-2*(x*x+z*z), 2*(y*z-x*w)],
+                     [2*(x*z-y*w),   2*(y*z+x*w),   1-2*(x*x+y*y)]])
+
+
+def yaw_elev(q):
+    R = quat_to_R(q)
+    return math.degrees(math.atan2(R[1, 0], R[0, 0])), \
+           math.degrees(math.asin(max(-1, min(1, R[2, 0]))))
+
+
+def norm180(a):
+    while a > 180:
+        a -= 360
+    while a < -180:
+        a += 360
+    return a
+
+
+def main():
+    ap = argparse.ArgumentParser(description="第一步·朝向镜像对齐（原地自转 yaw）")
+    ap.add_argument("--samples", type=int, default=30, help="插值点数（默认 30=1s @30Hz）")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--yes", action="store_true")
+    args = ap.parse_args()
+    n = max(2, args.samples)
+
+    ref_joints = yaml.safe_load(POSES.read_text(encoding="utf-8"))["poses"][REF_POSE]
+
+    robot, motion = GalbotRobot(), GalbotMotion()
+    try:
+        if not robot.init(set()) or not motion.init():
+            print("✗ init 失败"); return 2
+        time.sleep(1)
+
+        ee, yaws, elevs, errs = {}, {}, {}, {}
+        for c in ("right_arm", "left_arm"):
+            ee[c] = read_ee(motion, c)
+            yaws[c], elevs[c] = yaw_elev(ee[c][3:7])
+            st, fk = motion.forward_kinematics(
+                f"{c}_end_effector_mount_link", "base_link", {c: ref_joints[c]})
+            if st != gm.MotionStatus.SUCCESS:
+                raise RuntimeError(f"{c} 基准 FK 失败")
+            _, elev_ref = yaw_elev(np.array(fk, dtype=float)[3:7])
+            errs[c] = abs(elevs[c] - elev_ref)
+            print(f"{c:9s} yaw={yaws[c]:+.1f}°  仰角={elevs[c]:+.1f}°（误差 {errs[c]:+.1f}°）  "
+                  f"pos [{', '.join(f'{v:+.4f}' for v in ee[c][0:3])}]")
+
+        fixed = min(errs, key=errs.get)
+        moving = "left_arm" if fixed == "right_arm" else "right_arm"
+        target_yaw = norm180(-yaws[fixed])
+        delta = norm180(target_yaw - yaws[moving])
+        print(f"\n基准爪 = {fixed}（yaw {yaws[fixed]:+.1f}°，冻结）")
+        print(f"动爪   = {moving}  yaw {yaws[moving]:+.1f}° → 目标 {target_yaw:+.1f}°"
+              f"（镜像）  原地自转 {delta:+.1f}°")
+
+        if abs(delta) < 0.5:
+            print("已对齐（<0.5°），无需动作。")
+            return 0
+
+        # 固定臂 7 关节实值（下发表的恒值段）
+        names_all = [f"right_arm_joint{i}" for i in range(1, 8)] + \
+                    [f"left_arm_joint{i}" for i in range(1, 8)]
+        allq = robot.get_joint_positions(joint_names=names_all)
+        fixed_q = allq[7:] if fixed == "left_arm" else allq[:7]
+
+        if args.dry_run:
+            print("dry-run：不运动。")
+            return 0
+        if not args.yes:
+            input(f"\n⚠ {moving} 将原地自转 {abs(delta):.1f}°（位置零位移）。确认后回车…")
+
+        q_prev, samples = {}, []
+        pos_err_max, j_step_max = 0.0, 0.0
+        for i in range(1, n + 1):
+            t = i / n
+            ang = math.radians(delta) * t
+            Rz = np.array([[math.cos(ang), -math.sin(ang), 0],
+                           [math.sin(ang),  math.cos(ang), 0],
+                           [0, 0, 1]])
+            tgt = ee[moving].copy()
+            qq = Rz @ ee[moving][3:7]
+            tgt[3:7] = qq / np.linalg.norm(qq)
+            q, errm = ik_with_retry(motion, moving, tgt, q_prev.get(moving))
+            if q is None:
+                raise RuntimeError(f"{moving}@t={t:.2f} {errm}")
+            if moving in q_prev:
+                step = float(np.abs(q - q_prev[moving]).max())
+                j_step_max = max(j_step_max, step)
+                if step > JOINT_STEP_CAP:
+                    raise RuntimeError(f"解跳变 {moving}@t={t:.2f}: {step:.3f}rad")
+            st2, fk = motion.forward_kinematics(
+                f"{moving}_end_effector_mount_link", "base_link", {moving: q.tolist()})
+            if st2 != gm.MotionStatus.SUCCESS:
+                raise RuntimeError(f"FK 失败 {moving}@t={t:.2f}")
+            fkv = np.array(fk, dtype=float)
+            pe = float(np.linalg.norm(fkv[0:3] - ee[moving][0:3]))
+            pos_err_max = max(pos_err_max, pe)
+            if pe > POS_TOL:
+                raise RuntimeError(f"位置漂移 {moving}@t={t:.2f}: {pe*1000:.1f}mm")
+            q_prev[moving] = q
+            mv = [float(v) for v in q]
+            fx = [float(v) for v in fixed_q]
+            samples.append(np.array([*mv, *fx]) if moving == "right_arm"
+                           else np.array([*fx, *mv]))
+
+        print(f"下发完成：{n} 点 @30Hz（{n/30:.1f}s）  "
+              f"位置漂移峰值 {pos_err_max*1000:.2f}mm  关节步峰值 {j_step_max*1000:.1f}mrad")
+        time.sleep(0.3)
+        fin = read_ee(motion, moving)
+        fin_yaw, _ = yaw_elev(fin[3:7])
+        drift = float(np.linalg.norm(fin[0:3] - ee[moving][0:3])) * 1000
+        print(f"完成：{moving} yaw {fin_yaw:+.1f}°（目标 {target_yaw:+.1f}°，"
+              f"残差 {norm180(fin_yaw - target_yaw):+.2f}°）  位置漂移 {drift:.2f}mm")
+        return 0
+    except KeyboardInterrupt:
+        print("\n已中断", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print(f"朝向对齐失败：{exc}", file=sys.stderr)
+        return 1
+    finally:
+        robot.request_shutdown()
+        robot.wait_for_shutdown()
+        robot.destroy()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
