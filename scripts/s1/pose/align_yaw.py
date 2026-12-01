@@ -71,7 +71,10 @@ def norm180(a):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="第一步·朝向镜像对齐（原地自转 yaw）")
+    ap = argparse.ArgumentParser(description="朝向对齐：镜像（面对称）/ 中心对称两种模式")
+    ap.add_argument("--mode", choices=["mirror", "central"], default="mirror",
+                    help="mirror= yaw_动=−yaw_基准（面对称，warm 同款）；"
+                         "central= yaw_动=yaw_基准+180°（中心对称，朝向向量相反）")
     ap.add_argument("--samples", type=int, default=30, help="插值点数（默认 30=1s @30Hz）")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", action="store_true")
@@ -101,11 +104,16 @@ def main():
 
         fixed = min(errs, key=errs.get)
         moving = "left_arm" if fixed == "right_arm" else "right_arm"
-        target_yaw = norm180(-yaws[fixed])
+        if args.mode == "mirror":
+            target_yaw = norm180(-yaws[fixed])
+        else:
+            target_yaw = norm180(yaws[fixed] + 180.0)   # 中心对称：向量严格相反
         delta = norm180(target_yaw - yaws[moving])
-        print(f"\n基准爪 = {fixed}（yaw {yaws[fixed]:+.1f}°，冻结）")
+        # 大角度自转自动加密采样（~1°/点，30Hz 下腕速 ≈30°/s）
+        n = max(n, int(abs(delta)) + 1)
+        print(f"\n模式 = {args.mode}  基准爪 = {fixed}（yaw {yaws[fixed]:+.1f}°，冻结）")
         print(f"动爪   = {moving}  yaw {yaws[moving]:+.1f}° → 目标 {target_yaw:+.1f}°"
-              f"（镜像）  原地自转 {delta:+.1f}°")
+              f"  原地自转 {delta:+.1f}°")
 
         if abs(delta) < 0.5:
             print("已对齐（<0.5°），无需动作。")
