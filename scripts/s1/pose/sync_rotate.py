@@ -1,19 +1,21 @@
-"""第二步·同步转身（2026-12-01）：双臂协同像"双手持棍"一样绕竖轴做
-刚体旋转——两末端相对位姿（间距/方向/相对姿态）全程严格不变，左臂向
-前、右臂向后各沿弧线走一段，把两末端连线转到纯横向（θ→90°）。
+"""第二步·同步转身+朝向靠齐（2026-12-01 定稿）：一个动作同步完成两件事——
+①双臂"手持棍"绕竖轴刚体旋转（两末端相对位置不变，左臂向前右臂向后
+各沿弧线），把两末端连线转到纯横向（θ→90°，两末端 x 对齐=同一标准 yz
+平面）；②同一时间轴上两爪开口轴（夹爪 y 轴=用户视觉朝向，12-01 实测
+该轴已在 ±y 附近、x 轴才是前向轴）同步转向 y 方向水平（yaw→±90° 取
+较近者，仰角→0），与转身同进度同步到达，不分步，修正均为小角度。
 
-效果：两末端 x 对齐 → 同落在标准 yz 平面（用户要求的"标准 yoz 平面"）；
-两爪朝向随刚体旋转同步带着走——若此前朝向已 ⊥ 连线（sync_level 跑过），
-转完自动落到 yaw≈0° 纯正前。z 每爪严格不变（绕竖轴旋转不改任何点高度）。
-刚体家族：件在手安全（间距/方向/相对姿态全不变，件零拧动）。
-中点保持原位；对中（中点 y→0）用 center_arms 刚体平移收尾。
+末端间距/方向/每爪 z 全程锁死（位置刚体）；腕部姿态相对棍子会转动
+（相对姿态变化）→ 属抓取前空手整形动作，件在手勿用。
+旋转中心=两末端中点（保持原位）；对中（中点 y→0）用 center_arms 收尾。
 
-流程定位：step2_start 复位 → sync_level（仰角归零+朝向⊥连线）→
-sync_rotate（本工具，连线转正）→ center_arms（中线对齐）。
+流程：step2_start 复位 → sync_rotate（本工具，转身+靠齐一步到位）→
+center_arms（中线对齐）。
 
 用法（PYTHONPATH=/data/galbot/lib flash_pyrt311）：
-  python sync_rotate.py --dry-run   # 打印转角/两臂弧线/终态预测
-  python sync_rotate.py             # 执行（回车确认）
+  python sync_rotate.py --dry-run               # 零运动先验规划（含 IK 可行性）
+  python sync_rotate.py                         # 执行（回车确认）
+  python sync_rotate.py --yaw-target posy       # 开口轴指定 +y（默认取较近的 ±y）
 """
 from __future__ import annotations
 
@@ -29,10 +31,11 @@ try:
     from galbot_sdk.s1 import GalbotMotion, GalbotRobot
     sys.path.insert(0, __file__.rsplit("/", 1)[0])
     from align_level import ik_with_retry, read_ee
-    from align_yaw import norm180, quat_mul, yaw_elev
+    from align_yaw import norm180, quat_mul, quat_to_R
+    from sync_level import heading_of, min_rot_quat
     from retract_arms_sync import stream_table
 except ImportError as e:
-    raise SystemExit(f"依赖缺失（galbot_sdk 或同目录 align_level/align_yaw/retract_arms_sync）：{e}")
+    raise SystemExit(f"依赖缺失（galbot_sdk 或同目录 align_level/align_yaw/sync_level/retract_arms_sync）：{e}")
 
 HZ = 30.0
 POS_TOL = 0.002        # 位置误差判据 m
@@ -51,8 +54,10 @@ def rot_z_xy(xy, center, ang):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="双臂持棍式刚体转身（末端连线 θ→90°，相对位姿不变）")
-    ap.add_argument("--samples", type=int, default=45, help="插值点数（默认 45=1.5s @30Hz）")
+    ap = argparse.ArgumentParser(description="双臂持棍式转身 + 两爪朝向同步靠齐 y 向水平（一步到位）")
+    ap.add_argument("--samples", type=int, default=45, help="插值点数下限（按最大转角自动加密 ~1°/点）")
+    ap.add_argument("--yaw-target", choices=["auto", "posy", "negy"], default="auto",
+                    help="朝向靠齐目标：auto=±y 中较近者（默认），posy=+90°，negy=−90°")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", action="store_true")
     args = ap.parse_args()
@@ -75,43 +80,56 @@ def main():
         span0 = float(np.linalg.norm(P_L - P_R))
         center = (P_R + P_L) / 2.0             # 旋转中心 = 两末端中点（保持原位）
 
+        yaws, elevs = {}, {}   # 开口轴（夹爪 y 轴=用户视觉朝向）的方位/仰角
+        for c in ("right_arm", "left_arm"):
+            qn = ee[c][3:7] / np.linalg.norm(ee[c][3:7])
+            ay = quat_to_R(qn)[:, 1]
+            yaws[c] = math.degrees(math.atan2(ay[1], ay[0]))
+            elevs[c] = math.degrees(math.asin(max(-1.0, min(1.0, ay[2]))))
+        cands = {"posy": 90.0, "negy": -90.0}
+        psi_t = {c: (min(cands.values(), key=lambda t: abs(norm180(t - yaws[c])))
+                     if args.yaw_target == "auto" else cands[args.yaw_target])
+                 for c in ("right_arm", "left_arm")}
+        d_yaw = {c: norm180(psi_t[c] - yaws[c]) for c in ("right_arm", "left_arm")}
+
         print(f"末端连线 θ={theta:+.2f}° → 90.00°（装配体绕竖轴旋转 {delta:+.2f}°，"
               f"中点保持 [{center[0]:+.4f}, {center[1]:+.4f}]）")
-        yaws = {}
         for c in ("right_arm", "left_arm"):
-            yaws[c], elev = yaw_elev(ee[c][3:7] / np.linalg.norm(ee[c][3:7]))
             fin_xy = rot_z_xy(ee[c][0:2], center[0:2], math.radians(delta))
             dx = (fin_xy[0] - ee[c][0]) * 1000
             dy = (fin_xy[1] - ee[c][1]) * 1000
-            print(f"{c:9s} yaw={yaws[c]:+.2f}° → {norm180(yaws[c] + delta):+.2f}°（随刚体）  "
+            print(f"{c:9s} 开口轴(y) yaw={yaws[c]:+.2f}° → {psi_t[c]:+.2f}°"
+                  f"（腕转 {d_yaw[c]:+.2f}°，同步靠齐 y 向水平）  "
+                  f"开口仰角={elevs[c]:+.2f}° → 0.00°  "
                   f"z={ee[c][2]:+.4f}（不变）  弧线位移 [{dx:+.1f}, {dy:+.1f}] mm → "
                   f"终位 [{fin_xy[0]:+.4f}, {fin_xy[1]:+.4f}]")
-        print(f"约束：爪距 {span0*1000:.1f}mm 严格不变、相对姿态不变（件在手安全）、"
-              f"z 每爪不变")
+        print(f"约束：末端间距/方向刚体不变（爪距 {span0*1000:.1f}mm）、z 每爪不变、"
+              f"两爪开口轴与转身同进度同步转向 y 水平")
 
-        if abs(delta) < ANG_TOL:
-            print("已到位（<0.2°），无需动作。")
+        n = max(n, int(max(abs(delta), max(abs(v) for v in d_yaw.values()))) + 1)
+        if abs(delta) < ANG_TOL and max(abs(v) for v in d_yaw.values()) < ANG_TOL \
+                and max(abs(v) for v in elevs.values()) < ANG_TOL:
+            print("已到位（转角/朝向/仰角均 <0.2°），无需动作。")
             return 0
-        if args.dry_run:
-            print(f"dry-run：不运动。方案={n} 点 @30Hz（{n/30:.1f}s）刚体插值，"
-                  "双臂单流同步。")
-            return 0
-        if not args.yes:
-            input(f"\n⚠ 双臂将像持棍一样同步转身 {abs(delta):.1f}°（左右臂一前一后沿弧线，"
-                  "相对位姿不变）。确认无遮挡、急停可及后回车…")
 
-        # 刚体插值：每拍同一旋转角作用两臂（位置绕中点竖轴 + 姿态绕竖轴）
+        # 同步插值（零运动规划）：位置=持棍绕中点竖轴旋转；开口轴=yaw→±y、仰角→0
         q0 = {c: ee[c][3:7] / np.linalg.norm(ee[c][3:7]) for c in ("right_arm", "left_arm")}
+        d0h = {c: quat_to_R(q0[c])[:, 1] for c in ("right_arm", "left_arm")}
         q_prev, samples = {}, []
         pos_err_max = z_err_max = span_err_max = j_step_max = 0.0
         for i in range(1, n + 1):
-            ang = math.radians(delta) * i / n
+            t = i / n
+            ang = math.radians(delta) * t
             row = []
             for c in ("right_arm", "left_arm"):
                 xy = rot_z_xy(ee[c][0:2], center[0:2], ang)
+                psi = math.radians(yaws[c] + d_yaw[c] * t)
+                et = math.radians(elevs[c]) * (1.0 - t)
+                d1 = np.array([math.cos(psi) * math.cos(et),
+                               math.sin(psi) * math.cos(et),
+                               math.sin(et)])
+                qt = quat_mul(min_rot_quat(d0h[c], d1), q0[c])
                 tgt = np.array([xy[0], xy[1], ee[c][2], 0.0, 0.0, 0.0, 1.0])
-                qz = np.array([0.0, 0.0, math.sin(ang / 2), math.cos(ang / 2)])
-                qt = quat_mul(qz, q0[c])
                 tgt[3:7] = qt / np.linalg.norm(qt)
                 q, errm = ik_with_retry(motion, c, tgt, q_prev.get(c))
                 if q is None:
@@ -147,6 +165,14 @@ def main():
               f"爪距形变峰值 {span_err_max*1000:.2f}mm  位置误差峰值 {pos_err_max*1000:.2f}mm  "
               f"关节步峰值 {j_step_max*1000:.1f}mrad")
 
+        if args.dry_run:
+            print("dry-run：不运动。")
+            return 0
+        if not args.yes:
+            input(f"\n⚠ 双臂将同步完成：持棍转身 {delta:+.1f}° + 两爪腕部转向 y 水平"
+                  f"（右 {d_yaw['right_arm']:+.1f}° / 左 {d_yaw['left_arm']:+.1f}°），"
+                  "末端间距刚体不变。确认无遮挡、急停可及后回车…")
+
         for c in ("right_arm", "left_arm"):
             st_a = robot.acquire_controller(f"{c}_pvt_ctrl")
             st_s = robot.start_controller(c)
@@ -166,16 +192,24 @@ def main():
         fR, fL = fin["right_arm"][0:3], fin["left_arm"][0:3]
         span1 = float(np.linalg.norm(fL - fR))
         print("\n完成：")
+        res = 0.0
         for c in ("right_arm", "left_arm"):
-            fyaw, felev = yaw_elev(fin[c][3:7] / np.linalg.norm(fin[c][3:7]))
+            qn = fin[c][3:7] / np.linalg.norm(fin[c][3:7])
+            ay = quat_to_R(qn)[:, 1]
+            fyaw = math.degrees(math.atan2(ay[1], ay[0]))
+            felev = math.degrees(math.asin(max(-1.0, min(1.0, ay[2]))))
+            r = norm180(fyaw - psi_t[c])
+            res = max(res, abs(r))
             dz = (fin[c][2] - ee[c][2]) * 1000
-            print(f"  {c:9s} yaw→{fyaw:+.2f}°  仰角 {felev:+.2f}°  "
+            print(f"  {c:9s} 开口轴(y) yaw→{fyaw:+.2f}°（目标 {psi_t[c]:+.2f}°，"
+                  f"残差 {r:+.2f}°）  开口仰角 {felev:+.2f}°  "
                   f"pos [{', '.join(f'{v:+.4f}' for v in fin[c][0:3])}]  z 漂移 {dz:+.2f}mm")
         dx_fin = (fR[0] - fL[0]) * 1000
         print(f"  两末端 x 差 → {dx_fin:+.2f} mm（|x差|<3mm ⇒ 同一标准 yz 平面）  "
               f"爪距 {span0*1000:.1f} → {span1*1000:.1f} mm（形变 "
               f"{(span1-span0)*1000:+.2f}）")
-        return 0 if abs(dx_fin) <= 3 and abs(span1 - span0) <= 0.002 else 5
+        ok = abs(dx_fin) <= 3 and abs(span1 - span0) <= 0.002 and res <= 1.0
+        return 0 if ok else 5
     except KeyboardInterrupt:
         print("\n已中断", file=sys.stderr)
         return 130
