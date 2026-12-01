@@ -37,7 +37,7 @@ except ImportError as e:
 HZ = 30.0
 POS_TOL = 0.002        # 位置误差判据 m
 Z_TOL = 0.0015         # z 锁死判据 m
-SPAN_TOL = 0.001       # 爪距形变守卫 m
+SPAN_TOL = 0.002       # 爪距形变守卫 m（IK 逐点噪声级，实测 1mm 触发过紧 12-01）
 JOINT_STEP_CAP = 0.05
 ANG_TOL = 0.2          # 度，已到位判据
 
