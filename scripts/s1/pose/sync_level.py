@@ -1,13 +1,14 @@
-"""第二步·同步摆平（2026-12-01）：两爪朝向各自原地转到水平（仰角→0），
-末端位置与 z 全程锁死，双臂单流同步下发。
+"""第二步·同步摆平（2026-12-01 定稿）：两爪朝向各自原地转到"⊥ 两末端连线"
+方向且仰角归零——转完两朝向平行（同角度同步旋转），且两末端落在同一
+⊥ 朝向平面内（末端共面，沿朝向无错位）。位置与 z 全程锁死，双臂单流
+同步下发。
 
-原理：两爪朝向仰角不同（异面）→ 各自仰角归零后 yaw 相同 + 仰角相同
-= 3D 严格平行，平行线必共面 = "从异面摆到同一个面"。转的是腕部姿态，
-不动任何高度（每爪 z 不变由位置锁死保证）。
-对中（中线与机器人中线对齐）用 center_arms.py 刚体横移收尾，本工具不管。
+共面定义（用户 12-01 钉死）：共面 = "两个夹爪的末端共面"——两末端在
+⊥ 朝向的平面内齐平，判据 (P_R−P_L)·d → 0；转前两爪通常沿朝向错位
+（异面），转到位即共面。朝向线平行只是副产品。
 
 用法（PYTHONPATH=/data/galbot/lib flash_pyrt311）：
-  python sync_level.py --dry-run   # 打印两爪仰角与旋转方案
+  python sync_level.py --dry-run   # 打印两爪朝向/末端错位/旋转方案
   python sync_level.py             # 执行（回车确认）
 """
 from __future__ import annotations
@@ -24,7 +25,7 @@ try:
     from galbot_sdk.s1 import GalbotMotion, GalbotRobot
     sys.path.insert(0, __file__.rsplit("/", 1)[0])
     from align_level import ik_with_retry, read_ee
-    from align_yaw import quat_mul, quat_to_R, yaw_elev
+    from align_yaw import norm180, quat_mul, quat_to_R, yaw_elev
     from retract_arms_sync import stream_table
 except ImportError as e:
     raise SystemExit(f"依赖缺失（galbot_sdk 或同目录 align_level/align_yaw/retract_arms_sync）：{e}")
@@ -33,6 +34,7 @@ HZ = 30.0
 POS_TOL = 0.002        # 位置锁死判据 m
 JOINT_STEP_CAP = 0.05
 EPS_TOL = 0.2          # 仰角（度），小于此视为已水平
+OFF_TOL = 0.002        # 末端沿朝向错位判据 m（小于此视为已共面）
 
 
 def min_rot_quat(d0, d1):
@@ -53,18 +55,21 @@ def heading_of(q):
     return quat_to_R(q)[:, 0]
 
 
-def plan_arm(ee0, n):
-    """单臂采样：仰角线性→0、yaw 不变的最小旋转。返回 (targets, yaw, elev)。"""
+def plan_arm(ee0, n, yaw_tgt):
+    """单臂采样：yaw 线性→yaw_tgt、仰角线性→0 的最小旋转，位置锁死。"""
     P0 = ee0[0:3]
     q0 = ee0[3:7] / np.linalg.norm(ee0[3:7])
     yaw, elev = yaw_elev(q0)
-    psi, eps0 = math.radians(yaw), math.radians(elev)
-    d0 = np.array([math.cos(psi) * math.cos(eps0),
-                   math.sin(psi) * math.cos(eps0),
+    d_yaw = norm180(yaw_tgt - yaw)
+    psi0, eps0 = math.radians(yaw), math.radians(elev)
+    d0 = np.array([math.cos(psi0) * math.cos(eps0),
+                   math.sin(psi0) * math.cos(eps0),
                    math.sin(eps0)])
     tgts = []
     for i in range(1, n + 1):
-        et = eps0 * (1.0 - i / n)
+        t = i / n
+        psi = psi0 + math.radians(d_yaw) * t
+        et = eps0 * (1.0 - t)
         d1 = np.array([math.cos(psi) * math.cos(et),
                        math.sin(psi) * math.cos(et),
                        math.sin(et)])
@@ -75,8 +80,8 @@ def plan_arm(ee0, n):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="双爪朝向同步摆平（仰角→0，位置锁死）")
-    ap.add_argument("--samples", type=int, default=30, help="插值点数（默认 30=1s @30Hz）")
+    ap = argparse.ArgumentParser(description="双爪同步摆平（朝向⊥末端连线+仰角归零=末端共面）")
+    ap.add_argument("--samples", type=int, default=45, help="插值点数（默认 45=1.5s @30Hz）")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", action="store_true")
     args = ap.parse_args()
@@ -89,30 +94,47 @@ def main():
         time.sleep(1)
 
         ee = {c: read_ee(motion, c) for c in ("right_arm", "left_arm")}
-        plans, yaws, elevs = {}, {}, {}
+        dxy = ee["left_arm"][0:2] - ee["right_arm"][0:2]
+        if float(np.linalg.norm(dxy)) < 0.10:
+            print("✗ 两末端距离过近，连线轴无法定义", file=sys.stderr)
+            return 3
+        theta = math.degrees(math.atan2(float(dxy[1]), float(dxy[0])))
+        perp = norm180(theta - 90.0)           # ⊥ 末端连线方向（目标 yaw）
+
+        d0L, d0R = heading_of(ee["left_arm"][3:7]), heading_of(ee["right_arm"][3:7])
+        off0 = float(np.dot(ee["right_arm"][0:3] - ee["left_arm"][0:3], d0R))
+        ang0 = math.degrees(math.acos(max(-1.0, min(1.0, float(np.dot(d0L, d0R))))))
+
+        yaws, elevs = {}, {}
         for c in ("right_arm", "left_arm"):
-            plans[c], yaws[c], elevs[c] = plan_arm(ee[c], n)
-            print(f"{c:9s} yaw={yaws[c]:+.2f}°（保持）  仰角={elevs[c]:+.2f}° → 0.00°"
-                  f"（原地转 {abs(elevs[c]):.2f}°）  "
+            qn = ee[c][3:7] / np.linalg.norm(ee[c][3:7])
+            yaws[c], elevs[c] = yaw_elev(qn)
+        # ⊥ 方向取与各爪当前 yaw 最近的代表（避免 180° 翻转）
+        alt = norm180(perp + 180.0)
+        tgts = {c: min((perp, alt), key=lambda t: abs(norm180(t - yaws[c])))
+                for c in ("right_arm", "left_arm")}
+        plans = {c: plan_arm(ee[c], n, tgts[c])[0] for c in ("right_arm", "left_arm")}
+        d_yaws = {c: norm180(tgts[c] - yaws[c]) for c in ("right_arm", "left_arm")}
+        print(f"末端连线 θ={theta:+.1f}°，⊥目标 yaw={perp:+.2f}°")
+        for c in ("right_arm", "left_arm"):
+            print(f"{c:9s} yaw={yaws[c]:+.2f}° → {tgts[c]:+.2f}°（原地转 {d_yaws[c]:+.2f}°）  "
+                  f"仰角={elevs[c]:+.2f}° → 0.00°  "
                   f"pos [{', '.join(f'{v:+.4f}' for v in ee[c][0:3])}]")
+        print(f"\n现状：末端沿朝向错位 {off0*1000:+.1f} mm（≠0 = 末端异面）  "
+              f"两朝向夹角 {ang0:.2f}°")
 
-        dL, dR = heading_of(ee["left_arm"][3:7]), heading_of(ee["right_arm"][3:7])
-        mixed0 = abs(float(np.dot(np.cross(dL, dR),
-                                  ee["left_arm"][0:3] - ee["right_arm"][0:3])))
-        ang0 = math.degrees(math.acos(max(-1.0, min(1.0, float(np.dot(dL, dR))))))
-        print(f"\n现状：两朝向夹角 {ang0:.2f}°，共面残差 {mixed0:.4f}（异面）")
-
-        if max(abs(elevs["right_arm"]), abs(elevs["left_arm"])) < EPS_TOL:
-            print("已水平（<0.2°），无需动作。")
+        if abs(off0) < OFF_TOL and max(abs(elevs["right_arm"]),
+                                       abs(elevs["left_arm"])) < EPS_TOL:
+            print("已共面且水平（末端错位 <2mm，仰角 <0.2°），无需动作。")
             return 0
 
         if args.dry_run:
             print(f"dry-run：不运动。方案={n} 点 @30Hz（{n/30:.1f}s），"
-                  "双臂同步、位置与 z 全程锁死。")
+                  "双臂同步各转到位、位置与 z 全程锁死。")
             return 0
         if not args.yes:
-            input(f"\n⚠ 双腕将同步转平（右 {abs(elevs['right_arm']):.1f}° / "
-                  f"左 {abs(elevs['left_arm']):.1f}°，位置不动）。确认后回车…")
+            input(f"\n⚠ 双腕将同步自转（右 {d_yaws['right_arm']:+.1f}° / "
+                  f"左 {d_yaws['left_arm']:+.1f}°，位置不动）。确认后回车…")
 
         q_prev, samples = {}, []
         pos_err_max, j_step_max = 0.0, 0.0
@@ -160,16 +182,16 @@ def main():
 
         fin = {c: read_ee(motion, c) for c in ("right_arm", "left_arm")}
         fL, fR = heading_of(fin["left_arm"][3:7]), heading_of(fin["right_arm"][3:7])
-        mixed1 = abs(float(np.dot(np.cross(fL, fR),
-                                  fin["left_arm"][0:3] - fin["right_arm"][0:3])))
+        off1 = float(np.dot(fin["right_arm"][0:3] - fin["left_arm"][0:3], fR))
         ang1 = math.degrees(math.acos(max(-1.0, min(1.0, float(np.dot(fL, fR))))))
         print("\n完成：")
         for c in ("right_arm", "left_arm"):
-            fe, _ = yaw_elev(fin[c][3:7])
+            fyaw, felev = yaw_elev(fin[c][3:7])
             drift = float(np.linalg.norm(fin[c][0:3] - ee[c][0:3])) * 1000
-            print(f"  {c:9s} 仰角 {fe:+.2f}°  位置漂移 {drift:.2f}mm")
-        print(f"  两朝向夹角 {ang0:.2f}° → {ang1:.2f}°（≈0 = 平行）  "
-              f"共面残差 {mixed0:.4f} → {mixed1:.4f}（≈0 = 同一面）")
+            print(f"  {c:9s} yaw {yaws[c]:+.2f}° → {fyaw:+.2f}°（目标 {tgts[c]:+.2f}°）  "
+                  f"仰角 {felev:+.2f}°  位置漂移 {drift:.2f}mm")
+        print(f"  末端沿朝向错位 {off0*1000:+.1f} → {off1*1000:+.1f} mm"
+              f"（|错位|<2mm = 末端共面）  两朝向夹角 {ang0:.2f}° → {ang1:.2f}°")
         return 0
     except KeyboardInterrupt:
         print("\n已中断", file=sys.stderr)
