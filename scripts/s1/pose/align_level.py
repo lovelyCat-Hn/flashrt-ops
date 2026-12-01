@@ -144,7 +144,8 @@ def main():
         allq = robot.get_joint_positions(joint_names=names_all)
         fixed_q = allq[7:] if fixed == "left_arm" else allq[:7]
 
-        q_prev, samples, z_err_max, span_err_max, j_step_max = {}, [], 0.0, 0.0, 0.0
+        q_prev, samples = {}, []
+        z_err_max = span_err_max = pos_err_max = j_step_max = 0.0
         span0 = float(np.linalg.norm(P_m[0:3] - P_f[0:3]))
         for i in range(1, n + 1):
             t = i / n
