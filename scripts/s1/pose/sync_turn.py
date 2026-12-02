@@ -1,16 +1,22 @@
-"""第6步·定角刚体转身（2026-12-02）：绕过两夹持点中点的竖轴，双臂连同件
-整体旋转指定角度。全刚体=位置与姿态一起转，两末端相对位姿严格不变
-（件在手安全）；与 sync_rotate 不同：不修开口轴/仰角，只转角度。
+"""第6步·定角刚体转身（2026-12-02）：双臂连同件整体旋转指定角度。全刚体
+=位置与姿态一起转，两末端相对位姿严格不变（件在手安全）；与 sync_rotate
+不同：不修开口轴/仰角，只转角度。
+
+旋转轴（--pivot，默认 left=用户定案 12-02）：
+  left   = 左臂夹持点（门轴：左端件位钉死，左爪姿态随件微转、EE 走
+           补偿弧，右端绕轴扫大弧）
+  center = 两夹持点中点（两端各摆半弧）
 
 角度约定（俯视 xoy 平面，+x 前 / +y 左）：
   正 = 逆时针（右手 +z）；负 = 顺时针。例：--angle -4 = 俯视顺时针 4°。
 poses.yaml `tcp_offset:` 非零时旋转基准=真实夹持点（与 sync_rotate 同款），
-中点保持原位，夹持点间距/每爪 z 全程守卫。
+夹持点间距/每爪 z 全程守卫。
 
 用法（flash_pyrt311 环境）：
   python sync_turn.py --angle -4 --dry-run     # 俯视顺时针 4°（零运动看方案）
   python sync_turn.py --angle -4               # 执行（回车确认）
   python sync_turn.py --angle -4 --grip-pct 1 --grip-effort 60   # 带挤压
+  python sync_turn.py --angle 4                # 恢复（逆时针 4°）
 """
 from __future__ import annotations
 
@@ -43,10 +49,11 @@ ANG_TOL = 0.2          # 度，已到位判据
 CHAINS = ("right_arm", "left_arm")
 
 
-def run(robot, motion, *, angle=-4.0, samples=45, grip=None,
+def run(robot, motion, *, angle=-4.0, samples=45, grip=None, pivot="left",
         yes=False, dry_run=False):
     """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
-    angle 单位度，正=俯视逆时针/负=俯视顺时针；grip=(width, speed, effort) 时
+    angle 单位度，正=俯视逆时针/负=俯视顺时针；pivot="left"=绕左臂夹持点
+    （门轴）/"center"=绕两夹持点中点；grip=(width, speed, effort) 时
     运动全程双爪按该宽度挤压（保持夹紧防滑）。"""
     n = max(2, samples)
     try:
@@ -75,13 +82,18 @@ def run(robot, motion, *, angle=-4.0, samples=45, grip=None,
             return 3
         theta0 = math.degrees(math.atan2(float(dxy[1]), float(dxy[0])))
         span0 = float(np.linalg.norm(P_L - P_R))
-        center = (P_R + P_L) / 2.0             # 旋转中心 = 中点（保持原位）
+        if pivot == "left":
+            center = np.array(P_L)             # 旋转轴 = 左臂夹持点（门轴，保持原位）
+        else:
+            center = (P_R + P_L) / 2.0         # 旋转中心 = 中点（保持原位）
 
         d = float(angle)
         sense = "俯视顺时针" if d < 0 else "俯视逆时针"
+        axis_txt = (f"轴过左臂夹持点 [{center[0]:+.4f}, {center[1]:+.4f}]（左端钉死）"
+                    if pivot == "left" else
+                    f"中点保持 [{center[0]:+.4f}, {center[1]:+.4f}]")
         print(f"{bp}连线 θ={theta0:+.2f}° → {norm180p(theta0 + d):+.2f}°"
-              f"（转身 {d:+.1f}°={sense} {abs(d):.1f}°，"
-              f"中点保持 [{center[0]:+.4f}, {center[1]:+.4f}]）")
+              f"（转身 {d:+.1f}°={sense} {abs(d):.1f}°，{axis_txt}）")
         for c in CHAINS:
             fin_xy = rot_z_xy(base[c][0:2], center[0:2], math.radians(d))
             dx = (fin_xy[0] - base[c][0]) * 1000
@@ -90,7 +102,8 @@ def run(robot, motion, *, angle=-4.0, samples=45, grip=None,
                   f"终位 [{fin_xy[0]:+.4f}, {fin_xy[1]:+.4f}]  "
                   f"z={base[c][2]:+.4f}（不变）  姿态随件刚体旋转 {d:+.1f}°")
         print(f"约束：{bp}间距刚体不变（{'爪' if not tcp_on else '夹持点'}距 "
-              f"{span0*1000:.1f}mm）、z 每爪不变、姿态随件整体旋转")
+              f"{span0*1000:.1f}mm）、z 每爪不变、姿态随件整体旋转、"
+              f"转轴={'左臂夹持点' if pivot == 'left' else '中点'}")
 
         if abs(d) < ANG_TOL:
             print("已到位（|角度|<0.2°），无需动作。")
@@ -207,9 +220,12 @@ def norm180p(a):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="第6步·双臂随件定角刚体转身（绕夹持点中点竖轴）")
+    ap = argparse.ArgumentParser(description="第6步·双臂随件定角刚体转身（--pivot 选转轴）")
     ap.add_argument("--angle", type=float, default=-4.0,
                     help="转身角度 deg：正=俯视逆时针、负=俯视顺时针（默认 -4=顺时针 4°）")
+    ap.add_argument("--pivot", choices=["left", "center"], default="left",
+                    help="转轴：left=左臂夹持点（门轴，左端钉死；默认）/"
+                         "center=两夹持点中点")
     ap.add_argument("--samples", type=int, default=45,
                     help="插值点数下限（按转角自动加密 ~1°/点）")
     ap.add_argument("--grip-pct", type=float, default=None,
@@ -236,7 +252,7 @@ def main():
         if not robot.init(set()) or not motion.init():
             print("✗ init 失败"); return 2
         return run(robot, motion, angle=args.angle, samples=args.samples,
-                   grip=grip, yes=args.yes, dry_run=args.dry_run)
+                   grip=grip, pivot=args.pivot, yes=args.yes, dry_run=args.dry_run)
     finally:
         robot.request_shutdown()
         robot.wait_for_shutdown()
