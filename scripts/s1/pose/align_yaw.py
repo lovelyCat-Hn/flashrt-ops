@@ -1,14 +1,14 @@
-"""第一步·朝向对齐（2026-12-02 定稿）：预抓取默认 = lateral 绝对对齐——
-两爪开口轴（夹爪 y 轴=用户视觉朝向）各自直接转到 ±y 向水平（取较近者、
-仰角归零），双爪同一进度同步到达。无"基准爪"概念：目标不是另一只爪的
-当前朝向（相对对齐会把误差小的带向误差大的，12-02 用户实测否决），而是
-草稿图定义的绝对标准（开口轴沿横向水平）。
+"""第一步·朝向对齐（2026-12-02 定稿，带件首选）：match 默认——只动开口轴
+偏差大的爪，偏差小的爪冻结为参考；动爪开口轴（夹爪 y 轴=用户视觉朝向）
+转到 ±y 向水平（绝对标准，草稿图定稿），带夹取点弧补偿（接触点钉死，
+不把件从对面爪里撬出）。
 
-lateral（默认）：委托 sync_rotate 的开口轴靠齐实现（原地转腕、位置锁死）。
-match：目标 = 基准爪当前朝向（相对对齐，历史行为；基准=仰角误差 vs
-pick_1_warm 最小者）。
-axis：两爪都转到 ⊥ 两末端连线（严格关于连线轴对称）。
-mirror：yaw_动 = −yaw_基准（关于机器人正前方镜像，旧版）。
+match（默认）：绝对标准 ±y 水平 + 单爪修正 + 弧补偿。冻结判据=开口轴
+偏离 ±y 水平较小者（12-02 修订：旧版用仰角误差 vs pick_1_warm 且目标=
+基准爪当前朝向，实测会"误差小的向误差大的对齐"）。
+lateral：双爪各自转 ±y 水平（空手用——双爪同动带件会卡死）。
+axis/mirror/central：历史模式（axis 需两轮；mirror 机器人轴镜像；
+central 已弃用）。
 
 用法（PYTHONPATH=/data/galbot/lib flash_pyrt311）：
   python align_yaw.py --dry-run   # 打印两爪开口轴偏差/旋转方案
@@ -102,6 +102,15 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
 
         theta = perp = None
         dev = None
+        ay_yaw = {}   # 开口轴（夹爪 y 轴=用户视觉朝向）
+        for c in ("right_arm", "left_arm"):
+            qn = ee[c][3:7] / np.linalg.norm(ee[c][3:7])
+            ayv = quat_to_R(qn)[:, 1]
+            ay_yaw[c] = math.degrees(math.atan2(ayv[1], ayv[0]))
+        dev_lat = {}  # 开口轴偏离 ±y 水平线（折到 ±90°，带符号）
+        for c in ("right_arm", "left_arm"):
+            d = norm180(ay_yaw[c] - 90.0)
+            dev_lat[c] = norm180(d - 180.0) if abs(d) > 90 else d
         if mode == "axis":
             dxy = ee["left_arm"][0:2] - ee["right_arm"][0:2]
             if float(np.linalg.norm(dxy)) < 0.10:
@@ -114,23 +123,36 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
                 d = norm180(yaws[c] - perp)
                 dev[c] = norm180(d - 180.0) if abs(d) > 90 else d
             fixed = min(dev, key=lambda c: abs(dev[c]))   # 偏差小者冻结
+        elif mode == "match":
+            fixed = min(dev_lat, key=lambda c: abs(dev_lat[c]))  # 开口轴偏差小者冻结
         else:
-            fixed = min(errs, key=errs.get)               # 仰角误差小者冻结
+            fixed = min(errs, key=errs.get)               # 仰角误差小者冻结（mirror/central 旧口径）
         moving = "left_arm" if fixed == "right_arm" else "right_arm"
         if mode == "match":
-            target_yaw = norm180(yaws[fixed])            # 对齐到基准爪当前朝向
+            # 绝对标准（草稿图 12-02）：动爪开口轴 → 最近 ±y 水平；基准爪全程冻结
+            t90 = 90.0 if abs(norm180(90.0 - ay_yaw[moving])) <= \
+                abs(norm180(-90.0 - ay_yaw[moving])) else -90.0
+            target_yaw = t90
+            delta = norm180(t90 - ay_yaw[moving])
         elif mode == "axis":
             # ⊥ 连线方向取与当前 yaw 最近的代表（避免 180° 翻转）
             alt = norm180(perp + 180.0)
             target_yaw = min((perp, alt), key=lambda t: abs(norm180(t - yaws[moving])))
+            delta = norm180(target_yaw - yaws[moving])
         elif mode == "mirror":
             target_yaw = norm180(-yaws[fixed])
+            delta = norm180(target_yaw - yaws[moving])
         else:
             target_yaw = norm180(yaws[fixed] + 180.0)   # 中心对称：向量严格相反
-        delta = norm180(target_yaw - yaws[moving])
+            delta = norm180(target_yaw - yaws[moving])
         # 大角度自转自动加密采样（~1°/点，30Hz 下腕速 ≈30°/s）
         n = max(n, int(abs(delta)) + 1)
-        if mode == "axis":
+        if mode == "match":
+            print(f"\n模式 = match（绝对标准：开口轴 → ±y 水平）  基准爪 = {fixed}"
+                  f"（开口轴偏差 {dev_lat[fixed]:+.2f}°，冻结）")
+            print(f"动爪   = {moving}  开口轴偏差 {dev_lat[moving]:+.2f}°"
+                  f"  yaw {ay_yaw[moving]:+.1f}° → {target_yaw:+.1f}°  原地自转 {delta:+.1f}°")
+        elif mode == "axis":
             print(f"\n模式 = axis（对称轴=两末端连线 θ={theta:+.1f}°，⊥目标 {perp:+.1f}°）"
                   f"  基准爪 = {fixed}（⊥轴偏差 {dev[fixed]:+.2f}°，冻结）")
             print(f"动爪   = {moving}  ⊥轴偏差 {dev[moving]:+.2f}°"
@@ -221,7 +243,12 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
         time.sleep(0.3)
         time.sleep(0.3)
         fin = read_ee(motion, moving)
-        fin_yaw, _ = yaw_elev(fin[3:7])
+        fin_q = fin[3:7] / np.linalg.norm(fin[3:7])
+        if mode == "match":
+            ayv = quat_to_R(fin_q)[:, 1]              # match 残差按开口轴口径
+            fin_yaw = math.degrees(math.atan2(ayv[1], ayv[0]))
+        else:
+            fin_yaw, _ = yaw_elev(fin[3:7])
         fin_q = fin[3:7] / np.linalg.norm(fin[3:7])
         c_drift = float(np.linalg.norm(fin[0:3] + quat_to_R(fin_q) @ r_loc - P_c)) * 1000
         drift = float(np.linalg.norm(fin[0:3] - ee[moving][0:3])) * 1000
@@ -238,14 +265,14 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
 
 
 def main():
-    ap = argparse.ArgumentParser(description="朝向对齐：lateral（预抓取默认）/match/axis/mirror/central")
-    ap.add_argument("--mode", choices=["lateral", "match", "axis", "mirror", "central"],
-                    default="lateral",
-                    help="lateral= 两爪开口轴各自绝对对齐 ±y 向水平（预抓取默认，草稿图"
-                         "定稿 12-02：无基准爪概念，双爪各修各的小角同步到达）；"
-                         "match= 动爪对齐到基准爪当前朝向（相对对齐，历史行为）；"
-                         "axis= 两爪都转到⊥两末端连线（严格轴对称，需两轮）；"
-                         "mirror= yaw_动=−yaw_基准；central= yaw_动=yaw_基准+180°")
+    ap = argparse.ArgumentParser(description="朝向对齐：match（带件默认）/lateral/axis/mirror/central")
+    ap.add_argument("--mode", choices=["match", "lateral", "axis", "mirror", "central"],
+                    default="match",
+                    help="match= 只动开口轴偏差大的爪（偏差小者冻结），目标=±y 向水平"
+                         "绝对标准，带夹取点弧补偿（带件首选，12-02 定稿）；"
+                         "lateral= 双爪各自转 ±y 水平（空手用——双爪同动带件会卡死）；"
+                         "axis= 两爪都转到⊥两末端连线；mirror= 机器人轴镜像（旧）；"
+                         "central= 180° 反向（弃用）")
     ap.add_argument("--samples", type=int, default=30, help="插值点数（默认 30=1s @30Hz）")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", action="store_true")
