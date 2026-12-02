@@ -228,12 +228,14 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
         if np.linalg.norm(r_loc) > 1e-6:
             print(f"TCP 偏移（法兰系 mm）= [{r_loc[0]*1000:.0f}, {r_loc[1]*1000:.0f}, "
                   f"{r_loc[2]*1000:.0f}]  接触点按此模型钉死")
-        if contact_offset > 0:
+            print(f"EE 原点反向绕接触点走弧 ~{np.linalg.norm(r_loc) * abs(math.radians(delta)) * 1000:.0f}mm"
+                  f"（接触点全程不动，两末端原点距离会变）")
+        elif contact_offset > 0:
             print(f"夹取点弧补偿：d={contact_offset*1000:.0f}mm  EE 将反向绕接触点走 "
                   f"~{contact_offset * abs(math.radians(delta)) * 1000:.0f}mm 小弧"
                   f"（接触点钉死，末端原点距离会变）")
         else:
-            print("EE 原点锁死：位置零位移，两末端空间距离恒定（夹取点补偿未启用）")
+            print("EE 原点锁死：位置零位移，两末端空间距离恒定（接触点补偿未启用）")
 
         q_prev, samples_tab = {}, []
         pos_err_max, j_step_max = 0.0, 0.0

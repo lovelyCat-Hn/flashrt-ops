@@ -6,8 +6,11 @@
 SDK 只 init/shutdown 一次（不每阶段重启解释器）；姿态全实时读取现算；
 任一阶段 rc≠0 立即停链，不带着坏状态继续。restore 不含在内——需要可
 重复起点时先手动复位再跑本工具。
+poses.yaml `tcp_offset:` 对 ①② 自动生效（12-02：接触点按真实夹持中心
+计算，旋转基准=夹持点）；挤压配方默认=12-02 真机验证版（1% 行程 +
+effort 60，①②③ 全程保持防滑）。
 
-用法（PYTHONPATH=/data/galbot/lib flash_pyrt311）：
+用法（flash_pyrt311 环境）：
   python pose_prep.py --dry-run      # 四阶段依次干跑（零运动，看各段方案）
   python pose_prep.py                # 一次确认后全链自动执行
   python pose_prep.py --skip-center  # 只跑 ①②（不做对中/闭合）
@@ -42,14 +45,16 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="三阶段依次干跑（零运动）")
     ap.add_argument("--yes", action="store_true", help="跳过开链确认")
     ap.add_argument("--skip-center", action="store_true", help="只跑 ①②，不对中")
-    ap.add_argument("--grip-pct", type=float, default=None,
+    ap.add_argument("--grip-pct", type=float, default=1.0,
                     help="①②③ 运动全程双爪挤压，行程百分比 0-100（0%%=全闭 7mm，"
-                         "100%%=全开 110mm；薄钣金件通常取 2-5）。优先于 --grip-width；"
-                         "都不给=爪不受控")
+                         "100%%=全开 110mm；默认 1=12-02 真机验证配方；给 100=全程"
+                         "保持全开等效不挤压）。优先于 --grip-width")
     ap.add_argument("--grip-width", type=float, default=None,
                     help="同 --grip-pct 但用绝对宽度 m（0.007–0.11）")
     ap.add_argument("--grip-speed", type=float, default=0.15, help="爪速度帽 m/s（默认 0.15）")
-    ap.add_argument("--grip-effort", type=float, default=10.0, help="①②③ 爪夹持力上限 N·m（默认 10，上限 100）")
+    ap.add_argument("--grip-effort", type=float, default=60.0,
+                    help="①②③ 爪夹持力上限 N·m（默认 60=12-02 真机验证配方；"
+                         "上限 100，10 会滑件）")
     ap.add_argument("--close-pct", type=float, default=None,
                     help="④ 闭合目标行程百分比 0-100（默认 0=全闭 7mm 憋住件持续施压）")
     ap.add_argument("--close-effort", type=float, default=30.0,

@@ -8,11 +8,14 @@
 末端间距/方向/每爪 z 全程锁死（位置刚体）；腕部姿态相对棍子会转动
 （相对姿态变化）→ 属抓取前空手整形动作，件在手勿用。
 旋转中心=两末端中点（保持原位）；对中（中点 y→0）用 center_arms 收尾。
+poses.yaml `tcp_offset:` 非零时（12-02）：旋转/平面基准=真实夹持点
+（EE+R·tcp）——件轴按夹持点进标准 yoz 平面、腕转绕夹持点（EE 反向
+补偿走弧），夹持点间距刚体不变；tcp 全零时行为与旧版逐位一致。
 
 流程：step2_start 复位 → sync_rotate（本工具，转身+靠齐一步到位）→
 center_arms（中线对齐）。
 
-用法（PYTHONPATH=/data/galbot/lib flash_pyrt311）：
+用法（flash_pyrt311 环境）：
   python sync_rotate.py --dry-run               # 零运动先验规划（含 IK 可行性）
   python sync_rotate.py                         # 执行（回车确认）
   python sync_rotate.py --yaw-target posy       # 开口轴指定 +y（默认取较近的 ±y）
@@ -30,8 +33,9 @@ try:
     import galbot_sdk.s1 as gm
     from galbot_sdk.s1 import GalbotMotion, GalbotRobot
     sys.path.insert(0, __file__.rsplit("/", 1)[0])
+    import yaml
     from align_level import ik_with_retry, read_ee
-    from align_yaw import norm180, quat_mul, quat_to_R
+    from align_yaw import POSES, norm180, quat_mul, quat_to_R
     from sync_level import heading_of, min_rot_quat
     from retract_arms_sync import stream_table
 except ImportError as e:
@@ -61,7 +65,25 @@ def run(robot, motion, *, samples=45, yaw_target="auto", yes=False, dry_run=Fals
         time.sleep(1)
 
         ee = {c: read_ee(motion, c) for c in ("right_arm", "left_arm")}
-        P_R, P_L = ee["right_arm"][0:3], ee["left_arm"][0:3]
+        # TCP 偏移（12-02，与 align_yaw 同源）：poses.yaml tcp_offset 非零时
+        # 旋转基准=真实夹持点 EE+R·tcp。
+        tcp = {"right_arm": [0.0, 0.0, 0.0], "left_arm": [0.0, 0.0, 0.0]}
+        try:
+            t = yaml.safe_load(POSES.read_text(encoding="utf-8")).get("tcp_offset") or {}
+            for c in ("right_arm", "left_arm"):
+                if c in t:
+                    tcp[c] = [float(v) for v in list(t[c])[:3]]
+        except Exception:
+            pass
+        R0 = {c: quat_to_R(ee[c][3:7] / np.linalg.norm(ee[c][3:7]))
+              for c in ("right_arm", "left_arm")}
+        C_pt = {c: ee[c][0:3] + R0[c] @ np.array(tcp[c], dtype=float)
+                for c in ("right_arm", "left_arm")}
+        tcp_on = max(float(np.linalg.norm(tcp[c]))
+                     for c in ("right_arm", "left_arm")) > 1e-6
+        base = C_pt if tcp_on else {c: ee[c][0:3] for c in ("right_arm", "left_arm")}
+        bp = "夹持点" if tcp_on else "末端"
+        P_R, P_L = base["right_arm"], base["left_arm"]
         dxy = P_L[0:2] - P_R[0:2]
         if float(np.linalg.norm(dxy)) < 0.10:
             print("✗ 两末端距离过近，无法定义旋转", file=sys.stderr)
@@ -83,19 +105,19 @@ def run(robot, motion, *, samples=45, yaw_target="auto", yes=False, dry_run=Fals
                  for c in ("right_arm", "left_arm")}
         d_yaw = {c: norm180(psi_t[c] - yaws[c]) for c in ("right_arm", "left_arm")}
 
-        print(f"末端连线 θ={theta:+.2f}° → 90.00°（装配体绕竖轴旋转 {delta:+.2f}°，"
+        print(f"{bp}连线 θ={theta:+.2f}° → 90.00°（装配体绕竖轴旋转 {delta:+.2f}°，"
               f"中点保持 [{center[0]:+.4f}, {center[1]:+.4f}]）")
         for c in ("right_arm", "left_arm"):
-            fin_xy = rot_z_xy(ee[c][0:2], center[0:2], math.radians(delta))
-            dx = (fin_xy[0] - ee[c][0]) * 1000
-            dy = (fin_xy[1] - ee[c][1]) * 1000
+            fin_xy = rot_z_xy(base[c][0:2], center[0:2], math.radians(delta))
+            dx = (fin_xy[0] - base[c][0]) * 1000
+            dy = (fin_xy[1] - base[c][1]) * 1000
             print(f"{c:9s} 开口轴(y) yaw={yaws[c]:+.2f}° → {psi_t[c]:+.2f}°"
                   f"（腕转 {d_yaw[c]:+.2f}°，同步靠齐 y 向水平）  "
                   f"开口仰角={elevs[c]:+.2f}° → 0.00°  "
-                  f"z={ee[c][2]:+.4f}（不变）  弧线位移 [{dx:+.1f}, {dy:+.1f}] mm → "
+                  f"{bp} z={base[c][2]:+.4f}（不变）  弧线位移 [{dx:+.1f}, {dy:+.1f}] mm → "
                   f"终位 [{fin_xy[0]:+.4f}, {fin_xy[1]:+.4f}]")
-        print(f"约束：末端间距/方向刚体不变（爪距 {span0*1000:.1f}mm）、z 每爪不变、"
-              f"两爪开口轴与转身同进度同步转向 y 水平")
+        print(f"约束：{bp}间距/方向刚体不变（{'爪' if not tcp_on else '夹持点'}距 "
+              f"{span0*1000:.1f}mm）、z 每爪不变、两爪开口轴与转身同进度同步转向 y 水平")
 
         n = max(n, int(max(abs(delta), max(abs(v) for v in d_yaw.values()))) + 1)
         if abs(delta) < ANG_TOL and max(abs(v) for v in d_yaw.values()) < ANG_TOL and \
@@ -103,7 +125,8 @@ def run(robot, motion, *, samples=45, yaw_target="auto", yes=False, dry_run=Fals
             print("已到位（转角/朝向/仰角均 <0.2°），无需动作。")
             return 0
 
-        # 同步插值（零运动规划）：位置=持棍绕中点竖轴旋转；开口轴=yaw→±y、仰角→0
+        # 同步插值（零运动规划）：位置=基准点（夹持点）持棍绕中点竖轴旋转；
+        # 开口轴=yaw→±y、仰角→0；EE 反向绕夹持点补偿（tcp 全零=原样）
         q0 = {c: ee[c][3:7] / np.linalg.norm(ee[c][3:7]) for c in ("right_arm", "left_arm")}
         d0h = {c: quat_to_R(q0[c])[:, 1] for c in ("right_arm", "left_arm")}
         q_prev, samples = {}, []
@@ -113,14 +136,17 @@ def run(robot, motion, *, samples=45, yaw_target="auto", yes=False, dry_run=Fals
             ang = math.radians(delta) * t
             row = []
             for c in ("right_arm", "left_arm"):
-                xy = rot_z_xy(ee[c][0:2], center[0:2], ang)
+                xy = rot_z_xy(base[c][0:2], center[0:2], ang)
+                G_t = np.array([xy[0], xy[1], base[c][2]])
                 psi = math.radians(yaws[c] + d_yaw[c] * t)
                 et = math.radians(elevs[c]) * (1.0 - t)
                 d1 = np.array([math.cos(psi) * math.cos(et),
                                math.sin(psi) * math.cos(et),
                                math.sin(et)])
                 qt = quat_mul(min_rot_quat(d0h[c], d1), q0[c])
-                tgt = np.array([xy[0], xy[1], ee[c][2], 0.0, 0.0, 0.0, 1.0])
+                r_loc = np.array(tcp[c], dtype=float)
+                ee_t = G_t - quat_to_R(qt) @ r_loc          # EE 反向补偿：夹持点走刚体弧
+                tgt = np.array([ee_t[0], ee_t[1], ee_t[2], 0.0, 0.0, 0.0, 1.0])
                 tgt[3:7] = qt / np.linalg.norm(qt)
                 q, errm = ik_with_retry(motion, c, tgt, q_prev.get(c))
                 if q is None:
@@ -135,16 +161,17 @@ def run(robot, motion, *, samples=45, yaw_target="auto", yes=False, dry_run=Fals
                 if st2 != gm.MotionStatus.SUCCESS:
                     raise RuntimeError(f"FK 失败 {c}@{i}/{n}")
                 fkv = np.array(fk, dtype=float)
-                ze = abs(fkv[2] - ee[c][2])
+                G = fkv[0:3] + quat_to_R(fkv[3:7] / np.linalg.norm(fkv[3:7])) @ r_loc
+                ze = abs(G[2] - base[c][2])
                 z_err_max = max(z_err_max, ze)
                 if ze > Z_TOL:
                     raise RuntimeError(f"z 位移超差 {c}@{i}/{n}: {ze*1000:.1f}mm")
-                spane = abs(float(np.linalg.norm(fkv[0:3] - ee[("left_arm" if c == "right_arm"
-                                                                 else "right_arm")][0:3])) - span0)
+                spane = abs(float(np.linalg.norm(G - base[("left_arm" if c == "right_arm"
+                                                           else "right_arm")])) - span0)
                 span_err_max = max(span_err_max, spane)
                 if spane > SPAN_TOL:
-                    raise RuntimeError(f"爪距形变 {c}@{i}/{n}: {spane*1000:.1f}mm")
-                pe = float(np.linalg.norm(fkv[0:3] - tgt[0:3]))
+                    raise RuntimeError(f"{bp}距形变 {c}@{i}/{n}: {spane*1000:.1f}mm")
+                pe = float(np.linalg.norm(G - G_t))
                 pos_err_max = max(pos_err_max, pe)
                 if pe > POS_TOL:
                     raise RuntimeError(f"位置误差 {c}@{i}/{n}: {pe*1000:.1f}mm")
@@ -162,7 +189,7 @@ def run(robot, motion, *, samples=45, yaw_target="auto", yes=False, dry_run=Fals
         if not yes:
             input(f"\n⚠ 双臂将同步完成：持棍转身 {delta:+.1f}° + 两爪开口轴转向 y 水平"
                   f"（右 {d_yaw['right_arm']:+.1f}° / 左 {d_yaw['left_arm']:+.1f}°），"
-                  "末端间距刚体不变。确认无遮挡、急停可及后回车…")
+                  f"{bp}间距刚体不变。确认无遮挡、急停可及后回车…")
 
         for c in ("right_arm", "left_arm"):
             st_a = robot.acquire_controller(f"{c}_pvt_ctrl")
@@ -180,7 +207,9 @@ def run(robot, motion, *, samples=45, yaw_target="auto", yes=False, dry_run=Fals
         time.sleep(0.5)
 
         fin = {c: read_ee(motion, c) for c in ("right_arm", "left_arm")}
-        fR, fL = fin["right_arm"][0:3], fin["left_arm"][0:3]
+        finC = {c: fin[c][0:3] + quat_to_R(fin[c][3:7] / np.linalg.norm(fin[c][3:7]))
+                @ np.array(tcp[c], dtype=float) for c in ("right_arm", "left_arm")}
+        fR, fL = finC["right_arm"], finC["left_arm"]
         span1 = float(np.linalg.norm(fL - fR))
         print("\n完成：")
         res = 0.0
@@ -191,13 +220,13 @@ def run(robot, motion, *, samples=45, yaw_target="auto", yes=False, dry_run=Fals
             felev = math.degrees(math.asin(max(-1.0, min(1.0, ay[2]))))
             r = norm180(fyaw - psi_t[c])
             res = max(res, abs(r))
-            dz = (fin[c][2] - ee[c][2]) * 1000
+            dz = (finC[c][2] - base[c][2]) * 1000
             print(f"  {c:9s} 开口轴(y) yaw→{fyaw:+.2f}°（目标 {psi_t[c]:+.2f}°，"
                   f"残差 {r:+.2f}°）  开口仰角 {felev:+.2f}°  "
-                  f"pos [{', '.join(f'{v:+.4f}' for v in fin[c][0:3])}]  z 漂移 {dz:+.2f}mm")
+                  f"{bp}pos [{', '.join(f'{v:+.4f}' for v in finC[c][0:3])}]  z 漂移 {dz:+.2f}mm")
         dx_fin = (fR[0] - fL[0]) * 1000
-        print(f"  两末端 x 差 → {dx_fin:+.2f} mm（|x差|<3mm ⇒ 同一标准 yz 平面）  "
-              f"爪距 {span0*1000:.1f} → {span1*1000:.1f} mm（形变 "
+        print(f"  两{bp} x 差 → {dx_fin:+.2f} mm（|x差|<3mm ⇒ 同一标准 yz 平面）  "
+              f"{'爪' if not tcp_on else '夹持点'}距 {span0*1000:.1f} → {span1*1000:.1f} mm（形变 "
               f"{(span1-span0)*1000:+.2f}）")
         ok = abs(dx_fin) <= 3 and abs(span1 - span0) <= 0.002 and res <= 1.0
         return 0 if ok else 5
