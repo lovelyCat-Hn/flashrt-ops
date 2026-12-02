@@ -84,20 +84,26 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
     接触点全程不动（带件运行时不把件从对面爪里撬出）。"""
     n = max(2, samples)
     try:
-        ref_joints = yaml.safe_load(POSES.read_text(encoding="utf-8"))["poses"][REF_POSE]
         time.sleep(1)
 
         ee, yaws, elevs, errs = {}, {}, {}, {}
+        legacy = mode in ("mirror", "central")
+        ref_joints = None
+        if legacy:
+            ref_joints = yaml.safe_load(POSES.read_text(encoding="utf-8"))["poses"][REF_POSE]
         for c in ("right_arm", "left_arm"):
             ee[c] = read_ee(motion, c)
             yaws[c], elevs[c] = yaw_elev(ee[c][3:7])
-            st, fk = motion.forward_kinematics(
-                f"{c}_end_effector_mount_link", "base_link", {c: ref_joints[c]})
-            if st != gm.MotionStatus.SUCCESS:
-                raise RuntimeError(f"{c} 基准 FK 失败")
-            _, elev_ref = yaw_elev(np.array(fk, dtype=float)[3:7])
-            errs[c] = abs(elevs[c] - elev_ref)
-            print(f"{c:9s} yaw={yaws[c]:+.1f}°  仰角={elevs[c]:+.1f}°（误差 {errs[c]:+.1f}°）  "
+            err_s = ""
+            if legacy:
+                st, fk = motion.forward_kinematics(
+                    f"{c}_end_effector_mount_link", "base_link", {c: ref_joints[c]})
+                if st != gm.MotionStatus.SUCCESS:
+                    raise RuntimeError(f"{c} 基准 FK 失败")
+                _, elev_ref = yaw_elev(np.array(fk, dtype=float)[3:7])
+                errs[c] = abs(elevs[c] - elev_ref)
+                err_s = f"（warm 仰角误差 {errs[c]:+.1f}°）"
+            print(f"{c:9s} yaw={yaws[c]:+.1f}°  仰角={elevs[c]:+.1f}°{err_s}  "
                   f"pos [{', '.join(f'{v:+.4f}' for v in ee[c][0:3])}]")
 
         theta = perp = None
