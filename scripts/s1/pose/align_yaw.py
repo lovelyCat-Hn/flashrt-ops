@@ -18,6 +18,7 @@ axis/mirror/central：历史模式。
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import sys
 import time
@@ -40,6 +41,18 @@ REF_POSE = "pick_1_warm"
 HZ = 30.0
 POS_TOL = 0.002       # 位置锁死判据 m
 JOINT_STEP_CAP = 0.05
+LOG_DIR = Path(__file__).resolve().parent / "logs"
+
+
+def log_run(rec):
+    """追加一条 JSON 行到 logs/align_yaw.jsonl（动前/动后姿态+决策+结果）。"""
+    try:
+        LOG_DIR.mkdir(exist_ok=True)
+        rec["ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(LOG_DIR / "align_yaw.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        print(f"⚠ 日志写入失败：{exc}", file=sys.stderr)
 
 
 def quat_mul(qa, qb):
@@ -83,6 +96,8 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
     contact_offset>0 时启用夹取点弧补偿：动爪末端反向绕钉死的夹取点走弧，
     接触点全程不动（带件运行时不把件从对面爪里撬出）。"""
     n = max(2, samples)
+    rec = {"mode": mode, "contact_offset": contact_offset,
+           "grip": None if grip is None else list(grip), "before": None, "rc": None}
     try:
         time.sleep(1)
 
@@ -168,15 +183,29 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
             print(f"动爪   = {moving}  yaw {yaws[moving]:+.1f}° → 目标 {target_yaw:+.1f}°"
                   f"  原地自转 {delta:+.1f}°")
 
+        # 动前快照（含关节值，日志用；fixed_q 复用同一次读取）
+        names_all = [f"right_arm_joint{i}" for i in range(1, 8)] + \
+                    [f"left_arm_joint{i}" for i in range(1, 8)]
+        q14 = list(robot.get_joint_positions(joint_names=names_all))
+        rec["before"] = {c: {"pos": [round(float(v), 5) for v in ee[c][0:3]],
+                             "x_yaw": round(yaws[c], 2), "x_elev": round(elevs[c], 2),
+                             "open_yaw": round(ay_yaw[c], 2),
+                             "open_dev_lat": round(dev_lat[c], 2)}
+                         for c in ("right_arm", "left_arm")}
+        rec["joints"] = [round(v, 5) for v in q14]
+        rec["fixed"], rec["moving"] = fixed, moving
+        rec["delta"] = round(delta, 3)
+        rec["target_yaw"] = round(target_yaw, 3)
+
         if abs(delta) < 0.5:
             print("已对齐（<0.5°），无需动作。")
+            rec["rc"] = 0
+            rec["note"] = "已对齐"
+            log_run(rec)
             return 0
 
         # 固定臂 7 关节实值（下发表的恒值段）
-        names_all = [f"right_arm_joint{i}" for i in range(1, 8)] + \
-                    [f"left_arm_joint{i}" for i in range(1, 8)]
-        allq = robot.get_joint_positions(joint_names=names_all)
-        fixed_q = allq[7:] if fixed == "left_arm" else allq[:7]
+        fixed_q = np.array(q14[7:] if fixed == "left_arm" else q14[:7])
 
         # 夹取点弧补偿（带件防甩尾，12-02）：接触点 = EE + R·(0, ±d, 0)。原地转
         # yaw 时接触点本会扫 d·δ 的弧，经刚性件放大成对面爪处的甩动=撬出件；
@@ -227,6 +256,9 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
 
         if dry_run:
             print("dry-run：不运动。")
+            rec["rc"] = 0
+            rec["note"] = "dry-run"
+            log_run(rec)
             return 0
         if not yes:
             input(f"\n⚠ {moving} 将自转 {delta:+.1f}°（带夹取点补偿弧，接触点钉死）。"
@@ -255,18 +287,32 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
             fin_yaw = math.degrees(math.atan2(ayv[1], ayv[0]))
         else:
             fin_yaw, _ = yaw_elev(fin[3:7])
-        fin_q = fin[3:7] / np.linalg.norm(fin[3:7])
+        fin_ayv = quat_to_R(fin_q)[:, 1]
+        fin_open = math.degrees(math.atan2(fin_ayv[1], fin_ayv[0]))
         c_drift = float(np.linalg.norm(fin[0:3] + quat_to_R(fin_q) @ r_loc - P_c)) * 1000
         drift = float(np.linalg.norm(fin[0:3] - ee[moving][0:3])) * 1000
         print(f"完成：{moving} yaw {fin_yaw:+.1f}°（目标 {target_yaw:+.1f}°，"
               f"残差 {norm180(fin_yaw - target_yaw):+.2f}°）  位置漂移 {drift:.2f}mm"
               f"（含补偿弧）  夹取点漂移 {c_drift:.2f}mm")
+        rec["after"] = {moving: {"pos": [round(float(v), 5) for v in fin[0:3]],
+                                 "x_yaw": round(fin_yaw, 2),
+                                 "open_yaw": round(fin_open, 2)}}
+        rec["residual_deg"] = round(norm180(fin_yaw - target_yaw), 2)
+        rec["c_drift_mm"] = round(c_drift, 3)
+        rec["ee_drift_mm"] = round(drift, 3)
+        rec["rc"] = 0
+        log_run(rec)
         return 0
     except KeyboardInterrupt:
         print("\n已中断", file=sys.stderr)
+        rec["rc"] = 130
+        log_run(rec)
         return 130
     except Exception as exc:
         print(f"朝向对齐失败：{exc}", file=sys.stderr)
+        rec["rc"] = 1
+        rec["error"] = str(exc)
+        log_run(rec)
         return 1
 
 
