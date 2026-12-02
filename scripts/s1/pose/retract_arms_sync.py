@@ -214,7 +214,8 @@ def stream_table(robot, table, dt, grip=None):
 
 
 def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
-        move_dir=None, to_pose=None, grip=None, yes=False, dry_run=False):
+        move_dir=None, own_frame=False, to_pose=None, grip=None,
+        yes=False, dry_run=False):
     """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
     to_pose=poses.yaml 档位名：距离自动算——档位关节 FK 出目标 x 平面，回撤到
     两末端所在 x 与目标平面重合（pose_prep 后的标准收尾，12-02 用户定案）。
@@ -234,6 +235,15 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
                         "forward": np.array([1.0, 0.0, 0.0]),
                         "left":    np.array([0.0, 1.0, 0.0]),
                         "right":   np.array([0.0, -1.0, 0.0])}[move_dir]
+            if own_frame:
+                # --dir 方向随组件当前朝向转（转身后横移/后退跟随新姿态）：
+                # 方位角 ψ=两臂法兰 x 均值方向，move_vec 绕 z 转 ψ
+                ownp = {c: pull_dir(cur[c]) for c in CHAINS}
+                v = ownp["right_arm"] + ownp["left_arm"]
+                psi = math.atan2(float(v[1]), float(v[0]))
+                ca, sa = math.cos(psi), math.sin(psi)
+                move_vec = np.array([move_vec[0] * ca - move_vec[1] * sa,
+                                     move_vec[0] * sa + move_vec[1] * ca, 0.0])
 
         # 方向矢量（与 plan() 内部同构，提前算——--to 需要 dirs 折算平面距离）
         if move_vec is not None:
@@ -290,7 +300,8 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
             common_dir=not own_dir, move_vec=move_vec)
         n = len(table)
         print(f"\n规划完成（{time.monotonic()-t0:.1f}s，零运动）：")
-        mode = (f"--dir {move_dir}" if move_vec is not None else
+        mode = (f"--dir {move_dir}" + ("（随件朝向）" if own_frame else "")
+                if move_vec is not None else
                 ("公共方向(爪距不变)" if not own_dir else "各自朝向"))
         if to_pose is not None:
             mode += f" → {to_pose} 平面"
@@ -350,6 +361,9 @@ def main():
     ap.add_argument("--dir", choices=["back", "forward", "left", "right"],
                     help="base 系运动方向（微调用；back=后退, right=−y, left=+y）。"
                          "指定后双臂沿该轴刚体平移，优先于 --own-dir")
+    ap.add_argument("--own-frame", action="store_true",
+                    help="--dir 方向按组件当前朝向解释（随 sync_turn 转身旋转；"
+                         "默认=base 系固定方向不随转）")
     ap.add_argument("--grip-pct", type=float, default=None,
                     help="带件撤：全程双爪挤压行程百分比 0-100（如 1；优先于 --grip-width）")
     ap.add_argument("--grip-width", type=float, default=None, help="同 --grip-pct 但绝对宽度 m")
@@ -376,8 +390,8 @@ def main():
         if not motion.init():
             print("✗ motion init 失败（service_motion_plan 没跑？）"); return 2
         return run(robot, motion, distance=args.distance, tcp_speed=args.tcp_speed,
-                   own_dir=args.own_dir, move_dir=args.dir, to_pose=args.to,
-                   grip=grip, yes=args.yes, dry_run=args.dry_run)
+                   own_dir=args.own_dir, move_dir=args.dir, own_frame=args.own_frame,
+                   to_pose=args.to, grip=grip, yes=args.yes, dry_run=args.dry_run)
     finally:
         robot.request_shutdown()
         robot.wait_for_shutdown()
