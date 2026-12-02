@@ -90,11 +90,12 @@ def norm180(a):
 
 
 def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, grip=None,
-        contact_offset=0.05):
+        contact_offset=0.0):
     """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
     grip=(width, speed, effort) 时运动全程双爪按该宽度同批下发（保持挤压防滑）。
-    contact_offset>0 时启用夹取点弧补偿：动爪末端反向绕钉死的夹取点走弧，
-    接触点全程不动（带件运行时不把件从对面爪里撬出）。"""
+    contact_offset=0（默认，12-02 用户定案）：EE 原点锁死=两末端空间距离恒定；
+    >0 时启用夹取点弧补偿（EE 反向绕钉死的夹取点走弧——夹取点不动但
+    末端原点距离会变，二者不可兼得，取舍见 --contact-offset）。"""
     n = max(2, samples)
     rec = {"mode": mode, "contact_offset": contact_offset,
            "grip": None if grip is None else list(grip), "before": None, "rc": None}
@@ -291,9 +292,10 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
         fin_open = math.degrees(math.atan2(fin_ayv[1], fin_ayv[0]))
         c_drift = float(np.linalg.norm(fin[0:3] + quat_to_R(fin_q) @ r_loc - P_c)) * 1000
         drift = float(np.linalg.norm(fin[0:3] - ee[moving][0:3])) * 1000
+        comp_s = (f"（含补偿弧）  夹取点漂移 {c_drift:.2f}mm" if contact_offset > 0
+                  else "")
         print(f"完成：{moving} yaw {fin_yaw:+.1f}°（目标 {target_yaw:+.1f}°，"
-              f"残差 {norm180(fin_yaw - target_yaw):+.2f}°）  位置漂移 {drift:.2f}mm"
-              f"（含补偿弧）  夹取点漂移 {c_drift:.2f}mm")
+              f"残差 {norm180(fin_yaw - target_yaw):+.2f}°）  位置漂移 {drift:.2f}mm{comp_s}")
         rec["after"] = {moving: {"pos": [round(float(v), 5) for v in fin[0:3]],
                                  "x_yaw": round(fin_yaw, 2),
                                  "open_yaw": round(fin_open, 2)}}
@@ -328,9 +330,10 @@ def main():
     ap.add_argument("--samples", type=int, default=30, help="插值点数（默认 30=1s @30Hz）")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", action="store_true")
-    ap.add_argument("--contact-offset", type=float, default=0.05,
-                    help="夹取点弧补偿偏距 m（接触点偏离末端原点的距离，"
-                         "右臂本地 +y/左臂本地 −y；0=关闭补偿恢复纯原地自转）")
+    ap.add_argument("--contact-offset", type=float, default=0.0,
+                    help="0=EE 原点锁死（默认：两末端空间距离恒定，12-02 定案）；"
+                         ">0=夹取点弧补偿偏距 m（接触点钉死但末端原点距离会变，"
+                         "右臂本地 +y/左臂本地 −y）")
     ap.add_argument("--grip-pct", type=float, default=None,
                     help="对齐全程双爪挤压，行程百分比 0-100（0%%=全闭 7mm；防滑）")
     ap.add_argument("--grip-width", type=float, default=None,
