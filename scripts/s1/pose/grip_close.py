@@ -141,7 +141,9 @@ def main():
     ap.add_argument("--speed", type=float, default=0.005, help="闭合速度 m/s（默认 0.005 慢速）")
     ap.add_argument("--hold", type=float, default=5.0,
                     help="到目标后保持重发秒数（默认 5；-1=持续到 Ctrl-C；0=到即停）")
-    ap.add_argument("--effort", type=float, default=DEFAULT_EFFORT, help="夹持力上限（默认 10）")
+    ap.add_argument("--effort", type=float, default=30.0,
+                    help="夹持力上限 N·m（默认 30；头文件 galbot_robot.hpp 上限 100、"
+                         "出厂默认 5——12-02 实测 10 夹钣金件会滑）")
     ap.add_argument("--start-width", type=float, default=None,
                     help="起始宽度 m（默认用爪回读；回读不可靠时必给）")
     ap.add_argument("--dry-run", action="store_true")

@@ -49,7 +49,14 @@ def main():
     ap.add_argument("--grip-width", type=float, default=None,
                     help="同 --grip-pct 但用绝对宽度 m（0.007–0.11）")
     ap.add_argument("--grip-speed", type=float, default=0.15, help="爪速度帽 m/s（默认 0.15）")
-    ap.add_argument("--grip-effort", type=float, default=10.0, help="爪夹持力上限（默认 10）")
+    ap.add_argument("--grip-effort", type=float, default=10.0, help="①②③ 爪夹持力上限 N·m（默认 10，上限 100）")
+    ap.add_argument("--close-pct", type=float, default=None,
+                    help="④ 闭合目标行程百分比 0-100（默认 0=全闭 7mm 憋住件持续施压）")
+    ap.add_argument("--close-effort", type=float, default=30.0,
+                    help="④ 持续闭合夹持力上限 N·m（默认 30；头文件上限 100，"
+                         "12-02 实测 10 夹钣金件会滑）")
+    ap.add_argument("--close-hold", type=float, default=5.0,
+                    help="④ 到目标后保持秒数（-1=持续到 Ctrl-C；默认 5）")
     args = ap.parse_args()
 
     grip = None
@@ -80,7 +87,16 @@ def main():
 
         for title, fn in stages:
             print(f"\n{'=' * 52}\n== {title}\n{'=' * 52}", flush=True)
-            kw = {"grip": grip} if (grip is not None and fn is not grip_close.run) else {}
+            kw = {}
+            if fn is grip_close.run:
+                if args.close_pct is not None:
+                    pct = max(0.0, min(100.0, args.close_pct))
+                    kw["target"] = (grip_close.W_MIN
+                                    + pct / 100.0 * (grip_close.W_MAX - grip_close.W_MIN))
+                kw["effort"] = args.close_effort
+                kw["hold"] = args.close_hold
+            elif grip is not None:
+                kw["grip"] = grip
             rc = fn(robot, motion, yes=True, dry_run=args.dry_run, **kw)
             if rc != 0:
                 print(f"\n✗ 阶段失败（rc={rc}）：{title}，停链不继续", file=sys.stderr)
