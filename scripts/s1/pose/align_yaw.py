@@ -215,9 +215,12 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
         sgn = 1.0 if moving == "right_arm" else -1.0
         r_loc = np.array([0.0, sgn * contact_offset, 0.0])
         P_c = ee[moving][0:3] + quat_to_R(ee[moving][3:7]) @ r_loc
-        print(f"夹取点弧补偿：d={contact_offset*1000:.0f}mm  EE 将反向绕接触点走 "
-              f"~{contact_offset * abs(math.radians(delta)) * 1000:.0f}mm 小弧"
-              f"（接触点钉死，对面爪零扰动）")
+        if contact_offset > 0:
+            print(f"夹取点弧补偿：d={contact_offset*1000:.0f}mm  EE 将反向绕接触点走 "
+                  f"~{contact_offset * abs(math.radians(delta)) * 1000:.0f}mm 小弧"
+                  f"（接触点钉死，末端原点距离会变）")
+        else:
+            print("EE 原点锁死：位置零位移，两末端空间距离恒定（夹取点补偿未启用）")
 
         q_prev, samples_tab = {}, []
         pos_err_max, j_step_max = 0.0, 0.0
