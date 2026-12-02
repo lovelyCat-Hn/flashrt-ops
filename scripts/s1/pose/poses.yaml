@@ -5,6 +5,7 @@ schema: 1
 # 前移+右侧 12cm（改 y 为 -0.12）。
 tcp_offset:
   right_arm: [0.12, 0.0, 0.0]
+  left_arm: [0.12, 0.0, 0.0]
 poses:
   pick_1_warm:
     use: [right_arm, left_arm]
