@@ -224,6 +224,7 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
         r_loc = np.array(tcp[moving][:3], dtype=float)
         r_loc[1] += sgn * contact_offset
         P_c = ee[moving][0:3] + quat_to_R(ee[moving][3:7]) @ r_loc
+        rec["tcp_loc_mm"] = [round(float(v) * 1000, 1) for v in r_loc]
         if np.linalg.norm(r_loc) > 1e-6:
             print(f"TCP 偏移（法兰系 mm）= [{r_loc[0]*1000:.0f}, {r_loc[1]*1000:.0f}, "
                   f"{r_loc[2]*1000:.0f}]  接触点按此模型钉死")
