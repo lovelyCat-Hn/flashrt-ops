@@ -251,7 +251,20 @@ def main():
     ap.add_argument("--contact-offset", type=float, default=0.05,
                     help="夹取点弧补偿偏距 m（接触点偏离末端原点的距离，"
                          "右臂本地 +y/左臂本地 −y；0=关闭补偿恢复纯原地自转）")
+    ap.add_argument("--grip-pct", type=float, default=None,
+                    help="对齐全程双爪挤压，行程百分比 0-100（0%%=全闭 7mm；防滑）")
+    ap.add_argument("--grip-width", type=float, default=None,
+                    help="同 --grip-pct 但绝对宽度 m（0.007–0.11）")
+    ap.add_argument("--grip-speed", type=float, default=0.15, help="爪速度帽 m/s（默认 0.15）")
+    ap.add_argument("--grip-effort", type=float, default=10.0, help="爪夹持力上限 N·m（上限 100）")
     args = ap.parse_args()
+
+    grip = None
+    if args.grip_pct is not None:
+        pct = max(0.0, min(100.0, args.grip_pct))
+        grip = (0.007 + pct / 100.0 * (0.11 - 0.007), args.grip_speed, args.grip_effort)
+    elif args.grip_width is not None:
+        grip = (args.grip_width, args.grip_speed, args.grip_effort)
 
     robot, motion = GalbotRobot(), GalbotMotion()
     try:
@@ -259,7 +272,7 @@ def main():
             print("✗ init 失败"); return 2
         return run(robot, motion, mode=args.mode, samples=args.samples,
                    yes=args.yes, dry_run=args.dry_run,
-                   contact_offset=args.contact_offset)
+                   contact_offset=args.contact_offset, grip=grip)
     finally:
         robot.request_shutdown()
         robot.wait_for_shutdown()
