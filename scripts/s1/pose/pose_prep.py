@@ -94,6 +94,16 @@ def main():
     stages.append(STAGES[3])
     if not args.skip_retract:
         stages.append(STAGES[4])
+
+    close_w = grip_close.W_MIN
+    if args.close_pct is not None:
+        cp = max(0.0, min(100.0, args.close_pct))
+        close_w = (grip_close.W_MIN
+                   + cp / 100.0 * (grip_close.W_MAX - grip_close.W_MIN))
+    print(f"\n挤压通道：①②③ 轻预压 "
+          + (f"{grip[0]*1000:.1f}mm/effort {grip[2]:.0f}" if grip else "不受控")
+          + f"  →  ④⑤ 终态夹紧 {close_w*1000:.1f}mm/effort {args.close_effort:.0f}"
+          + ("（dry-run 不下发）" if args.dry_run else ""))
     if not args.yes and not args.dry_run:
         input(f"⚠ 全链 {len(stages)} 阶段自动执行、中途不再确认"
               + (f"（双爪全程按 {args.grip_width*1000:.1f}mm 挤压"
@@ -122,12 +132,7 @@ def main():
                 kw = {"to_pose": args.retract_to, "tcp_speed": args.retract_speed}
                 # ⑤ 挤压沿用 ④ 终态夹紧（宽度=闭合目标、effort=close_effort）——
                 # 不是 ①②③ 的轻预压档；进程内持续重发，爪力全程不掉
-                cw = grip_close.W_MIN
-                if args.close_pct is not None:
-                    pct = max(0.0, min(100.0, args.close_pct))
-                    cw = (grip_close.W_MIN
-                          + pct / 100.0 * (grip_close.W_MAX - grip_close.W_MIN))
-                kw["grip"] = (cw, 0.005, args.close_effort)
+                kw["grip"] = (close_w, 0.005, args.close_effort)
             elif grip is not None:
                 kw["grip"] = grip
             rc = fn(robot, motion, yes=True, dry_run=args.dry_run, **kw)
