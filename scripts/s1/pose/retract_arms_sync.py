@@ -14,11 +14,14 @@
 ⚠ 会真实运动双臂。前提：退出槽道直线无遮挡；急停可及。
 依赖 service_motion_plan（IK 用，WORKING 模式在跑）。
 
-用法：
-  PYTHONPATH=/data/galbot/lib ~/miniforge3/envs/flash_pyrt311/bin/python \
-      retract_arms_sync.py --dry-run                # 只规划打印，不运动
-  ... retract_arms_sync.py --distance 0.05          # 首次探步 5cm
-  ... retract_arms_sync.py --distance 0.15 --tcp-speed 0.04
+用法（flash_pyrt311 环境）：
+  python retract_arms_sync.py --dry-run                # 只规划打印，不运动
+  ... retract_arms_sync.py --distance 0.05             # 首次探步 5cm
+  ... retract_arms_sync.py --to retract_front --tcp-speed 0.03
+      # 距离自动算：读 poses.yaml 档位 FK 出目标 x 平面，退到当前末端
+      # 与该平面重合（pose_prep 后的标准收尾，12-02 用户定案）
+  ... retract_arms_sync.py --distance 0.08 --grip-pct 1 --grip-effort 60
+      # 带件撤：全程双爪挤压（组接口，与 pose_prep ①②③ 同款）
 """
 from __future__ import annotations
 
@@ -28,6 +31,8 @@ import sys
 import time
 
 import numpy as np
+import yaml
+from pathlib import Path
 
 try:
     import galbot_sdk.s1 as gm
@@ -208,25 +213,13 @@ def stream_table(robot, table, dt, grip=None):
     return 0
 
 
-def main():
-    ap = argparse.ArgumentParser(description="双臂真·同步恒高直线回撤（共享时间轴单流）")
-    ap.add_argument("--distance", type=float, default=0.10, help="总回撤距离 m（默认 0.10）")
-    ap.add_argument("--tcp-speed", type=float, default=TCP_SPEED, help=f"末端进给 m/s（默认 {TCP_SPEED}）")
-    ap.add_argument("--own-dir", action="store_true",
-                    help="各臂沿自身朝向退（默认=公共方向刚体平移，爪间距严格不变）")
-    ap.add_argument("--dir", choices=["back", "forward", "left", "right"],
-                    help="base 系运动方向（微调用；back=后退, right=−y, left=+y）。"
-                         "指定后双臂沿该轴刚体平移，优先于 --own-dir")
-    ap.add_argument("--dry-run", action="store_true", help="只规划打印，不运动")
-    ap.add_argument("--yes", action="store_true", help="跳过回车确认")
-    args = ap.parse_args()
-
-    robot, motion = GalbotRobot(), GalbotMotion()
+def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
+        move_dir=None, to_pose=None, grip=None, yes=False, dry_run=False):
+    """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
+    to_pose=poses.yaml 档位名：距离自动算——档位关节 FK 出目标 x 平面，回撤到
+    两末端所在 x 与目标平面重合（pose_prep 后的标准收尾，12-02 用户定案）。
+    grip=(width, speed, effort) 时运动全程双爪挤压防滑。"""
     try:
-        if not robot.init(set()):
-            print("✗ robot init 失败"); return 2
-        if not motion.init():
-            print("✗ motion init 失败（service_motion_plan 没跑？）"); return 2
         time.sleep(1)
 
         cur = {c: read_ee(motion, c) for c in CHAINS}
@@ -236,31 +229,85 @@ def main():
 
         t0 = time.monotonic()
         move_vec = None
-        if args.dir:
+        if move_dir:
             move_vec = {"back":    np.array([-1.0, 0.0, 0.0]),
                         "forward": np.array([1.0, 0.0, 0.0]),
                         "left":    np.array([0.0, 1.0, 0.0]),
-                        "right":   np.array([0.0, -1.0, 0.0])}[args.dir]
+                        "right":   np.array([0.0, -1.0, 0.0])}[move_dir]
+
+        # 方向矢量（与 plan() 内部同构，提前算——--to 需要 dirs 折算平面距离）
+        if move_vec is not None:
+            dirs = {c: move_vec for c in CHAINS}
+        else:
+            own = {c: pull_dir(cur[c]) for c in CHAINS}
+            if not own_dir:
+                v = own["right_arm"] + own["left_arm"]
+                v = v / np.linalg.norm(v)
+                dirs = {c: v for c in CHAINS}
+            else:
+                dirs = own
+
+        dist = distance
+        sx = None
+        if to_pose is not None:
+            if dist is not None:
+                print("✗ --to 与 --distance 互斥", file=sys.stderr)
+                return 3
+            lib = yaml.safe_load((Path(__file__).resolve().parent / "poses.yaml")
+                                 .read_text(encoding="utf-8")).get("poses", {})
+            pose = lib.get(to_pose)
+            if not pose or not all(c in pose for c in CHAINS):
+                print(f"✗ 档位 {to_pose} 不存在或缺双臂关节", file=sys.stderr)
+                return 3
+            if abs(float(np.mean([dirs[c][0] for c in CHAINS]))) < 0.5:
+                print("✗ 运动方向 x 分量过小，按 x 平面定位无意义", file=sys.stderr)
+                return 3
+            sx = {}
+            for c in CHAINS:
+                st2, fk = motion.forward_kinematics(
+                    f"{c}_end_effector_mount_link", "base_link",
+                    {c: [float(v) for v in pose[c]]})
+                if st2 != gm.MotionStatus.SUCCESS:
+                    print(f"✗ 档位 {to_pose} FK 失败 {c}", file=sys.stderr)
+                    return 3
+                sx[c] = float(np.array(fk, dtype=float)[0])
+            need = {c: (cur[c][0] - sx[c]) / dirs[c][0] for c in CHAINS}
+            dist = float(np.mean(list(need.values())))
+            spread = abs(need["right_arm"] - need["left_arm"])
+            print(f"目标平面 x（档位 {to_pose}）：右 {sx['right_arm']:+.4f} / "
+                  f"左 {sx['left_arm']:+.4f}  当前 x：右 {cur['right_arm'][0]:+.4f} / "
+                  f"左 {cur['left_arm'][0]:+.4f}")
+            print(f"→ 计算回撤 {dist*1000:.1f} mm（两臂所需差 {spread*1000:.1f} mm，"
+                  "取均值刚体平移）")
+            if spread > 0.01:
+                print("⚠ 两臂所需距离差 >1cm（起点与档位姿态差得远？），以均值落平面")
+            if dist <= 0.005:
+                print("已在该平面（≤5mm），无需后退。")
+                return 0
+
         table, dt, j_step_max, z_err_max, dirs = plan(
-            motion, cur, args.distance, args.tcp_speed,
-            common_dir=not args.own_dir, move_vec=move_vec)
+            motion, cur, dist, tcp_speed,
+            common_dir=not own_dir, move_vec=move_vec)
         n = len(table)
         print(f"\n规划完成（{time.monotonic()-t0:.1f}s，零运动）：")
-        mode = (f"--dir {args.dir}" if move_vec is not None else
-                ("公共方向(爪距不变)" if not args.own_dir else "各自朝向"))
+        mode = (f"--dir {move_dir}" if move_vec is not None else
+                ("公共方向(爪距不变)" if not own_dir else "各自朝向"))
+        if to_pose is not None:
+            mode += f" → {to_pose} 平面"
         print(f"  模式={mode}  "
               f"运动矢量 [{dirs['right_arm'][0]:+.3f}, {dirs['right_arm'][1]:+.3f}]")
         print(f"  采样 {n} 点 @ {HZ:.0f}Hz  时长 {n*DT:.1f}s  "
-              f"关节步峰值 {j_step_max*1000:.1f}mrad  z 误差峰值 {z_err_max*1000:.2f}mm")
-        if args.dry_run:
+              f"关节步峰值 {j_step_max*1000:.1f}mrad  z 误差峰值 {z_err_max*1000:.2f}mm"
+              + (f"  爪挤压 width={grip[0]*1000:.1f}mm effort={grip[2]:.0f}" if grip else ""))
+        if dry_run:
             print("dry-run：不运动。")
             return 0
-        if not args.yes:
-            input(f"\n⚠ 双臂将同步直线回撤 {args.distance:.2f}m / {n*DT:.1f}s。"
+        if not yes:
+            input(f"\n⚠ 双臂将同步直线回撤 {dist:.2f}m / {n*DT:.1f}s。"
                   "确认退出槽道无遮挡、急停可及后回车…")
 
         print("\n下发中…")
-        rc = stream_table(robot, table, dt)
+        rc = stream_table(robot, table, dt, grip=grip)
 
         time.sleep(0.5)                           # 末点走完
         if rc:
@@ -270,11 +317,17 @@ def main():
         ok = True
         for c in CHAINS:
             dz = (fin[c][2] - cur[c][2]) * 1000
+            ex = (f"  距目标平面 {(fin[c][0]-sx[c])*1000:+.1f} mm"
+                  if sx is not None else "")
             print(f"  {c:9s} pos [{', '.join(f'{v:+.4f}' for v in fin[c][0:3])}]  "
-                  f"z 总漂移 {dz:+.2f}mm")
+                  f"z 总漂移 {dz:+.2f}mm{ex}")
             if abs(dz) > 5.0:
                 ok = False
-        print("z 高度保持 " + ("合格 ✓" if ok else "⚠ 超 5mm，检查"))
+            if sx is not None and abs(fin[c][0] - sx[c]) > 0.01:
+                ok = False
+        tag = "z 高度保持" + ("；平面落位" if sx is not None else "") + \
+            (" 合格 ✓" if ok else " ⚠ 超差，检查")
+        print(tag)
         return 0
     except KeyboardInterrupt:
         print("\n已中断（停发即停，轨迹走完当前拍即静止）", file=sys.stderr)
@@ -282,6 +335,49 @@ def main():
     except Exception as exc:
         print(f"同步回撤失败：{exc}", file=sys.stderr)
         return 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description="双臂真·同步恒高直线回撤（共享时间轴单流）")
+    ap.add_argument("--distance", type=float, default=None,
+                    help="总回撤距离 m（默认 0.10；与 --to 互斥）")
+    ap.add_argument("--to", default=None, metavar="POSE",
+                    help="回撤到 poses.yaml 档位的 x 平面（推荐 retract_front）——"
+                         "距离自动计算，pose_prep 后的标准收尾")
+    ap.add_argument("--tcp-speed", type=float, default=TCP_SPEED, help=f"末端进给 m/s（默认 {TCP_SPEED}）")
+    ap.add_argument("--own-dir", action="store_true",
+                    help="各臂沿自身朝向退（默认=公共方向刚体平移，爪间距严格不变）")
+    ap.add_argument("--dir", choices=["back", "forward", "left", "right"],
+                    help="base 系运动方向（微调用；back=后退, right=−y, left=+y）。"
+                         "指定后双臂沿该轴刚体平移，优先于 --own-dir")
+    ap.add_argument("--grip-pct", type=float, default=None,
+                    help="带件撤：全程双爪挤压行程百分比 0-100（如 1；优先于 --grip-width）")
+    ap.add_argument("--grip-width", type=float, default=None, help="同 --grip-pct 但绝对宽度 m")
+    ap.add_argument("--grip-speed", type=float, default=0.15, help="爪速度帽 m/s")
+    ap.add_argument("--grip-effort", type=float, default=60.0, help="爪夹持力上限 N·m（上限 100）")
+    ap.add_argument("--dry-run", action="store_true", help="只规划打印，不运动")
+    ap.add_argument("--yes", action="store_true", help="跳过回车确认")
+    args = ap.parse_args()
+
+    grip = None
+    if args.grip_pct is not None:
+        pct = max(0.0, min(100.0, args.grip_pct))
+        args.grip_width = 0.007 + pct / 100.0 * (0.11 - 0.007)
+    if args.grip_width is not None:
+        if not (0.007 <= args.grip_width <= 0.11):
+            print("✗ --grip-width 超出爪行程 0.007–0.11 m", file=sys.stderr)
+            return 3
+        grip = (args.grip_width, args.grip_speed, args.grip_effort)
+
+    robot, motion = GalbotRobot(), GalbotMotion()
+    try:
+        if not robot.init(set()):
+            print("✗ robot init 失败"); return 2
+        if not motion.init():
+            print("✗ motion init 失败（service_motion_plan 没跑？）"); return 2
+        return run(robot, motion, distance=args.distance, tcp_speed=args.tcp_speed,
+                   own_dir=args.own_dir, move_dir=args.dir, to_pose=args.to,
+                   grip=grip, yes=args.yes, dry_run=args.dry_run)
     finally:
         robot.request_shutdown()
         robot.wait_for_shutdown()

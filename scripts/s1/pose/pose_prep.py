@@ -1,19 +1,22 @@
-"""一键姿态准备流（2026-12-01）：单 SDK 会话串联四阶段，中途零停顿——
+"""一键姿态准备流（2026-12-01，12-02 增⑤）：单 SDK 会话串联五阶段，中途零停顿——
   ① align_yaw.run    第一步·朝向对齐（match：冻水平误差小的爪，另一爪对齐它）
   ② sync_rotate.run  第二步·持棍转身 θ→90° + 开口轴同步靠齐 y 向水平
   ③ center_arms.run  对中（两末端中点 y → 0，对齐机器人中线）
   ④ grip_close.run   夹爪持续闭合（防钣金件下滑，到目标宽度后保持施压）
+  ⑤ retract_arms_sync.run 同步后退到标准平面（--retract-to 档位 FK 出目标
+     x 平面，距离自动算，默认 retract_front；带挤压通道）
 SDK 只 init/shutdown 一次（不每阶段重启解释器）；姿态全实时读取现算；
 任一阶段 rc≠0 立即停链，不带着坏状态继续。restore 不含在内——需要可
 重复起点时先手动复位再跑本工具。
 poses.yaml `tcp_offset:` 对 ①② 自动生效（12-02：接触点按真实夹持中心
 计算，旋转基准=夹持点）；挤压配方默认=12-02 真机验证版（1% 行程 +
-effort 60，①②③ 全程保持防滑）。
+effort 60，①②③⑤ 全程保持防滑）。
 
 用法（flash_pyrt311 环境）：
-  python pose_prep.py --dry-run      # 四阶段依次干跑（零运动，看各段方案）
+  python pose_prep.py --dry-run      # 五阶段依次干跑（零运动，看各段方案）
   python pose_prep.py                # 一次确认后全链自动执行
-  python pose_prep.py --skip-center  # 只跑 ①②（不做对中/闭合）
+  python pose_prep.py --skip-center  # 只跑 ①②
+  python pose_prep.py --skip-retract # 不做⑤后退收尾
 """
 from __future__ import annotations
 
@@ -29,6 +32,7 @@ try:
     import sync_rotate
     import center_arms
     import grip_close
+    import retract_arms_sync
 except ImportError as e:
     raise SystemExit(f"依赖缺失（galbot_sdk 或同目录工具）：{e}")
 
@@ -37,6 +41,7 @@ STAGES = [
     ("第二步·转身+开口轴靠齐", sync_rotate.run),
     ("对中", center_arms.run),
     ("夹爪持续闭合（防滑）", grip_close.run),
+    ("同步后退到标准平面", retract_arms_sync.run),
 ]
 
 
@@ -44,7 +49,13 @@ def main():
     ap = argparse.ArgumentParser(description="一键姿态准备流（对齐→转身靠齐→对中，单 SDK 会话）")
     ap.add_argument("--dry-run", action="store_true", help="三阶段依次干跑（零运动）")
     ap.add_argument("--yes", action="store_true", help="跳过开链确认")
-    ap.add_argument("--skip-center", action="store_true", help="只跑 ①②，不对中")
+    ap.add_argument("--skip-center", action="store_true", help="跳过③对中")
+    ap.add_argument("--skip-retract", action="store_true",
+                    help="不跑 ⑤ 同步后退（默认退到 --retract-to 档位的 x 平面）")
+    ap.add_argument("--retract-to", default="retract_front", metavar="POSE",
+                    help="⑤ 的目标档位（距离自动算；默认 retract_front）")
+    ap.add_argument("--retract-speed", type=float, default=0.03,
+                    help="⑤ 末端进给 m/s（默认 0.03）")
     ap.add_argument("--grip-pct", type=float, default=1.0,
                     help="①②③ 运动全程双爪挤压，行程百分比 0-100（0%%=全闭 7mm，"
                          "100%%=全开 110mm；默认 1=12-02 真机验证配方；给 100=全程"
@@ -75,7 +86,12 @@ def main():
             return 3
         grip = (args.grip_width, args.grip_speed, args.grip_effort)
 
-    stages = STAGES[:2] if args.skip_center else STAGES
+    stages = list(STAGES[:2])
+    if not args.skip_center:
+        stages.append(STAGES[2])
+    stages.append(STAGES[3])
+    if not args.skip_retract:
+        stages.append(STAGES[4])
     if not args.yes and not args.dry_run:
         input(f"⚠ 全链 {len(stages)} 阶段自动执行、中途不再确认"
               + (f"（双爪全程按 {args.grip_width*1000:.1f}mm 挤压"
@@ -100,6 +116,10 @@ def main():
                                     + pct / 100.0 * (grip_close.W_MAX - grip_close.W_MIN))
                 kw["effort"] = args.close_effort
                 kw["hold"] = args.close_hold
+            elif fn is retract_arms_sync.run:
+                kw = {"to_pose": args.retract_to, "tcp_speed": args.retract_speed}
+                if grip is not None:
+                    kw["grip"] = grip
             elif grip is not None:
                 kw["grip"] = grip
             rc = fn(robot, motion, yes=True, dry_run=args.dry_run, **kw)
