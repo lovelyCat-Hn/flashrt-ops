@@ -42,14 +42,21 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="三阶段依次干跑（零运动）")
     ap.add_argument("--yes", action="store_true", help="跳过开链确认")
     ap.add_argument("--skip-center", action="store_true", help="只跑 ①②，不对中")
+    ap.add_argument("--grip-pct", type=float, default=None,
+                    help="①②③ 运动全程双爪挤压，行程百分比 0-100（0%%=全闭 7mm，"
+                         "100%%=全开 110mm；薄钣金件通常取 2-5）。优先于 --grip-width；"
+                         "都不给=爪不受控")
     ap.add_argument("--grip-width", type=float, default=None,
-                    help="①②③ 运动全程双爪宽度控制 m（如 0.03=按 3cm 挤住件防滑，"
-                         "与臂同一批指令持续下发）；不给=爪不受控")
+                    help="同 --grip-pct 但用绝对宽度 m（0.007–0.11）")
     ap.add_argument("--grip-speed", type=float, default=0.15, help="爪速度帽 m/s（默认 0.15）")
     ap.add_argument("--grip-effort", type=float, default=10.0, help="爪夹持力上限（默认 10）")
     args = ap.parse_args()
 
     grip = None
+    if args.grip_pct is not None:
+        pct = max(0.0, min(100.0, args.grip_pct))
+        args.grip_width = (grip_close.W_MIN
+                           + pct / 100.0 * (grip_close.W_MAX - grip_close.W_MIN))
     if args.grip_width is not None:
         if not (0.007 <= args.grip_width <= 0.11):
             print("✗ --grip-width 超出 S1 爪行程 0.007–0.11 m", file=sys.stderr)
@@ -59,7 +66,9 @@ def main():
     stages = STAGES[:2] if args.skip_center else STAGES
     if not args.yes and not args.dry_run:
         input(f"⚠ 全链 {len(stages)} 阶段自动执行、中途不再确认"
-              + (f"（双爪全程按 {args.grip_width*1000:.0f}mm 挤压）" if grip else "")
+              + (f"（双爪全程按 {args.grip_width*1000:.1f}mm 挤压"
+                 + (f"，来自 {args.grip_pct:.0f}% 行程" if args.grip_pct is not None else "")
+                 + "）" if grip else "")
               + "。确认无遮挡、急停可及后回车…")
 
     robot, motion = GalbotRobot(), GalbotMotion()

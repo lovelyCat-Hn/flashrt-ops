@@ -135,6 +135,9 @@ def main():
     ap = argparse.ArgumentParser(description="双爪持续闭合（防滑夹紧，关节流 position=宽度）")
     ap.add_argument("--target", type=float, default=W_MIN,
                     help=f"目标宽度 m（默认 {W_MIN}=行程下限，被件憋住持续施压）")
+    ap.add_argument("--target-pct", type=float, default=None,
+                    help="目标宽度按行程百分比 0-100（0%%=全闭 7mm，100%%=全开 110mm）；"
+                         "给定时覆盖 --target")
     ap.add_argument("--speed", type=float, default=0.005, help="闭合速度 m/s（默认 0.005 慢速）")
     ap.add_argument("--hold", type=float, default=5.0,
                     help="到目标后保持重发秒数（默认 5；-1=持续到 Ctrl-C；0=到即停）")
@@ -144,6 +147,10 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", action="store_true")
     args = ap.parse_args()
+    target = args.target
+    if args.target_pct is not None:
+        pct = max(0.0, min(100.0, args.target_pct))
+        target = W_MIN + pct / 100.0 * (W_MAX - W_MIN)
 
     robot, motion = GalbotRobot(), GalbotMotion()
     try:
@@ -151,7 +158,7 @@ def main():
             print("✗ robot init 失败"); return 2
         if not motion.init():
             print("✗ motion init 失败（service_motion_plan 没跑？）"); return 2
-        return run(robot, motion, target=args.target, speed=args.speed, hold=args.hold,
+        return run(robot, motion, target=target, speed=args.speed, hold=args.hold,
                    effort=args.effort, start_width=args.start_width,
                    yes=args.yes, dry_run=args.dry_run)
     finally:
