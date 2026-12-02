@@ -77,9 +77,12 @@ def norm180(a):
     return a
 
 
-def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, grip=None):
+def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, grip=None,
+        contact_offset=0.05):
     """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
-    grip=(width, speed, effort) 时运动全程双爪按该宽度同批下发（保持挤压防滑）。"""
+    grip=(width, speed, effort) 时运动全程双爪按该宽度同批下发（保持挤压防滑）。
+    contact_offset>0 时启用夹取点弧补偿：动爪末端反向绕钉死的夹取点走弧，
+    接触点全程不动（带件运行时不把件从对面爪里撬出）。"""
     n = max(2, samples)
     try:
         ref_joints = yaml.safe_load(POSES.read_text(encoding="utf-8"))["poses"][REF_POSE]
@@ -148,21 +151,27 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
         allq = robot.get_joint_positions(joint_names=names_all)
         fixed_q = allq[7:] if fixed == "left_arm" else allq[:7]
 
-        if dry_run:
-            print("dry-run：不运动。")
-            return 0
-        if not yes:
-            input(f"\n⚠ {moving} 将原地自转 {abs(delta):.1f}°（位置零位移）。确认后回车…")
+        # 夹取点弧补偿（带件防甩尾，12-02）：接触点 = EE + R·(0, ±d, 0)。原地转
+        # yaw 时接触点本会扫 d·δ 的弧，经刚性件放大成对面爪处的甩动=撬出件；
+        # 令 EE 反向绕"钉死的接触点"走弧，接触点全程不动（残余仅开口轴相对
+        # 件的 δ 拧转）。右臂接触点在本地 +y 侧、左臂在 −y 侧（镜像安装）。
+        sgn = 1.0 if moving == "right_arm" else -1.0
+        r_loc = np.array([0.0, sgn * contact_offset, 0.0])
+        P_c = ee[moving][0:3] + quat_to_R(ee[moving][3:7]) @ r_loc
+        print(f"夹取点弧补偿：d={contact_offset*1000:.0f}mm  EE 将反向绕接触点走 "
+              f"~{contact_offset * abs(math.radians(delta)) * 1000:.0f}mm 小弧"
+              f"（接触点钉死，对面爪零扰动）")
 
         q_prev, samples_tab = {}, []
         pos_err_max, j_step_max = 0.0, 0.0
         for i in range(1, n + 1):
             t = i / n
             ang = math.radians(delta) * t
-            tgt = ee[moving].copy()
             qz = np.array([0.0, 0.0, math.sin(ang/2), math.cos(ang/2)])   # 绕世界 z 轴
-            qq = quat_mul(qz, ee[moving][3:7])
-            tgt[3:7] = qq / np.linalg.norm(qq)
+            q_t = quat_mul(qz, ee[moving][3:7])
+            q_t = q_t / np.linalg.norm(q_t)
+            pos_t = P_c - quat_to_R(q_t) @ r_loc          # EE 反向绕接触点补偿走弧
+            tgt = np.concatenate([pos_t, q_t])
             q, errm = ik_with_retry(motion, moving, tgt, q_prev.get(moving))
             if q is None:
                 raise RuntimeError(f"{moving}@t={t:.2f} {errm}")
@@ -176,10 +185,10 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
             if st2 != gm.MotionStatus.SUCCESS:
                 raise RuntimeError(f"FK 失败 {moving}@t={t:.2f}")
             fkv = np.array(fk, dtype=float)
-            pe = float(np.linalg.norm(fkv[0:3] - ee[moving][0:3]))
+            pe = float(np.linalg.norm(fkv[0:3] - tgt[0:3]))   # 目标跟踪误差（补偿模式下 EE 本应移动）
             pos_err_max = max(pos_err_max, pe)
             if pe > POS_TOL:
-                raise RuntimeError(f"位置漂移 {moving}@t={t:.2f}: {pe*1000:.1f}mm")
+                raise RuntimeError(f"位置跟踪误差 {moving}@t={t:.2f}: {pe*1000:.1f}mm")
             q_prev[moving] = q
             mv = [float(v) for v in q]
             fx = [float(v) for v in fixed_q]
@@ -187,7 +196,14 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
                                else np.array([*fx, *mv]))
 
         print(f"规划完成：{n} 点 @30Hz（{n/30:.1f}s）  "
-              f"位置漂移峰值 {pos_err_max*1000:.2f}mm  关节步峰值 {j_step_max*1000:.1f}mrad")
+              f"位置跟踪误差峰值 {pos_err_max*1000:.2f}mm  关节步峰值 {j_step_max*1000:.1f}mrad")
+
+        if dry_run:
+            print("dry-run：不运动。")
+            return 0
+        if not yes:
+            input(f"\n⚠ {moving} 将自转 {delta:+.1f}°（带夹取点补偿弧，接触点钉死）。"
+                  "确认后回车…")
 
         # 使能两臂 PVT 控制器（未 start 时指令被受理但不执行）
         for c in ("right_arm", "left_arm"):
@@ -207,9 +223,12 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
         time.sleep(0.3)
         fin = read_ee(motion, moving)
         fin_yaw, _ = yaw_elev(fin[3:7])
+        fin_q = fin[3:7] / np.linalg.norm(fin[3:7])
+        c_drift = float(np.linalg.norm(fin[0:3] + quat_to_R(fin_q) @ r_loc - P_c)) * 1000
         drift = float(np.linalg.norm(fin[0:3] - ee[moving][0:3])) * 1000
         print(f"完成：{moving} yaw {fin_yaw:+.1f}°（目标 {target_yaw:+.1f}°，"
-              f"残差 {norm180(fin_yaw - target_yaw):+.2f}°）  位置漂移 {drift:.2f}mm")
+              f"残差 {norm180(fin_yaw - target_yaw):+.2f}°）  位置漂移 {drift:.2f}mm"
+              f"（含补偿弧）  夹取点漂移 {c_drift:.2f}mm")
         return 0
     except KeyboardInterrupt:
         print("\n已中断", file=sys.stderr)
@@ -229,6 +248,9 @@ def main():
     ap.add_argument("--samples", type=int, default=30, help="插值点数（默认 30=1s @30Hz）")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", action="store_true")
+    ap.add_argument("--contact-offset", type=float, default=0.05,
+                    help="夹取点弧补偿偏距 m（接触点偏离末端原点的距离，"
+                         "右臂本地 +y/左臂本地 −y；0=关闭补偿恢复纯原地自转）")
     args = ap.parse_args()
 
     robot, motion = GalbotRobot(), GalbotMotion()
@@ -236,7 +258,8 @@ def main():
         if not robot.init(set()) or not motion.init():
             print("✗ init 失败"); return 2
         return run(robot, motion, mode=args.mode, samples=args.samples,
-                   yes=args.yes, dry_run=args.dry_run)
+                   yes=args.yes, dry_run=args.dry_run,
+                   contact_offset=args.contact_offset)
     finally:
         robot.request_shutdown()
         robot.wait_for_shutdown()
