@@ -32,8 +32,10 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
+import numpy as np
 import yaml
 
 try:
@@ -108,6 +110,63 @@ def snapshot_rows():
         return None
 
 
+def restore_arms_stream(pose, group_plan, speed=0.5, dry_run=False, yes=False):
+    """双臂关节流同步复位（12-02）：14 关节一条 30Hz 单流同时到位，替代
+    restore_pose.sh 逐组慢复位。smoothstep 速度规划，到位后回读校验。"""
+    from galbot_sdk.s1 import GalbotRobot          # 懒加载：show/extract 不依赖 SDK
+    from retract_arms_sync import stream_table     # 同目录工具链同款下发
+
+    robot = GalbotRobot()
+    try:
+        if not robot.init(set()):
+            print("✗ robot init 失败"); return 2
+        names_all = [f"right_arm_joint{i}" for i in range(1, 8)] + \
+                    [f"left_arm_joint{i}" for i in range(1, 8)]
+        q0 = np.array(robot.get_joint_positions(joint_names=names_all), dtype=float)
+        q1 = q0.copy()
+        idx = {"right_arm": slice(0, 7), "left_arm": slice(7, 14)}
+        for g in group_plan:
+            q1[idx[g]] = np.array(pose[g], dtype=float)
+        delta = float(np.abs(q1 - q0).max())
+        dur = max(0.5, delta / speed)
+        n = max(2, int(dur * 30))
+        table = []
+        for i in range(1, n + 1):
+            s = i / n
+            s = s * s * (3.0 - 2.0 * s)            # smoothstep 加减速
+            table.append(q0 + (q1 - q0) * s)
+        print(f"双臂流式复位：最大关节差 {delta:.3f} rad @ {speed} rad/s → "
+              f"{n} 点 @30Hz（{n/30:.1f}s）")
+        if dry_run:
+            print("dry-run：不运动。")
+            return 0
+        if not yes:
+            input("⚠ 双臂将同步复位到存档姿态。确认无遮挡、急停可及后回车…")
+
+        for c in ("right_arm_pvt_ctrl", "left_arm_pvt_ctrl"):
+            robot.acquire_controller(c)
+            st = robot.start_controller(c.replace("_pvt_ctrl", ""))
+            if st is not None and getattr(st, "value", 0) != 0:
+                print(f"✗ {c} start 失败：{st}", file=sys.stderr)
+                return 6
+        print("下发中…")
+        rc = stream_table(robot, table, 1.0 / 30.0)
+        if rc:
+            return rc
+        time.sleep(0.5)
+        fin = np.array(robot.get_joint_positions(joint_names=names_all), dtype=float)
+        err = np.abs(fin - q1)
+        for g in group_plan:
+            print(f"  {g:9s} 到位误差峰值 {err[idx[g]].max()*1000:.1f} mrad")
+        ok = err.max() <= 0.02
+        print("复位 " + ("合格 ✓" if ok else "⚠ 超差 >20mrad，检查"))
+        return 0 if ok else 5
+    finally:
+        robot.request_shutdown()
+        robot.wait_for_shutdown()
+        robot.destroy()
+
+
 def main():
     ap = argparse.ArgumentParser(description="S1 姿态库（单一 YAML 管理）")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -122,11 +181,15 @@ def main():
     p.add_argument("name")
     p.add_argument("--out", default=None)
 
-    p = sub.add_parser("restore", help="提取 section 并调用 restore_pose.sh 执行")
+    p = sub.add_parser("restore", help="复位存档姿态（双臂=关节流同步；其余组=restore_pose.sh）")
     p.add_argument("name")
     p.add_argument("--group", default=None,
-                   help="透传 restore_pose.sh（torso/right_arm/left_arm/head）")
-    p.add_argument("--dry-run", action="store_true", help="透传 restore_pose.sh --dry-run")
+                   help="只恢复该组（right_arm/left_arm 走流式；torso/head 透传 sh）")
+    p.add_argument("--dry-run", action="store_true", help="只打印方案，不运动")
+    p.add_argument("--speed", type=float, default=0.5,
+                   help="双臂流式复位的关节速度 rad/s（默认 0.5）")
+    p.add_argument("--yes", action="store_true", help="跳过回车确认")
+    p.add_argument("--sh", action="store_true", help="强制走旧 restore_pose.sh 逐组路径")
 
     args = ap.parse_args()
     data = load_lib()
@@ -192,6 +255,10 @@ def main():
 
         print(f"恢复 {args.name}，组序：{' → '.join(g or '全量' for g in group_plan)}"
               + ("（dry-run）" if args.dry_run else ""))
+        if not args.sh and all(g in ("right_arm", "left_arm") for g in group_plan):
+            # 双臂组 → 关节流同步复位（12-02：一条 14 关节流同时到位，快于逐组 sh）
+            return restore_arms_stream(pose, group_plan, speed=args.speed,
+                                       dry_run=args.dry_run, yes=args.yes)
         for g in group_plan:
             cmd = [str(RESTORE_SH)]
             if args.dry_run:
