@@ -1,15 +1,14 @@
-"""第6步·转身-平移组合序列（2026-12-02 固化版）：pose_prep 链尾状态为起点，
-按既定小步序列把件调整到目标位姿——三次顺时针转身（绕左端门轴）与
-旋转系后退/横移交替。用户真机分 7 步手动验证过（亚毫米复算吻合），
-本脚本是同一序列的单会话串联版；验证通过后再整体接进 pose_prep。
+"""第6步·转身-横移组合序列（2026-12-02 定稿两步版）：pose_prep 链尾状态
+为起点——①绕左臂夹持点顺时针转身 20°；②沿组件自己的"右"横移 6cm。
+用户真机验证定案（曾试过七步转身-后退-横移交替版，实践发现两步已够）。
+本脚本为单会话串联版；验证通过后整体接进 pose_prep。
 
 ⚠ 起点约束：必须从 pose_prep 链尾（⑤ 后的停泊位）起跑——序列是相对
 运动，中途状态起跑会叠加在已有转角/位移上。
 
-步骤表（改序列只动这里）：
-  turn  = sync_turn（绕左臂夹持点刚体转身，angle 正=俯视逆时针/负=顺时针）
-  back  = retract 默认模式（沿两臂朝向均值反向后退=组件自己的"后方"）
-  lat   = retract --dir right --own-frame（组件自己的"右"横移）
+步骤表（改序列只动这里；--reverse 自动取逆倒序复原）：
+  turn = sync_turn（绕左臂夹持点刚体转身，angle 正=俯视逆时针/负=顺时针）
+  lat  = retract --dir right --own-frame（组件自己的"右"横移）
 
 用法（flash_pyrt311 环境）：
   python turn_shift_seq.py --dry-run     # 全部步骤只规划（零运动）
@@ -38,16 +37,10 @@ try:
 except ImportError as e:
     raise SystemExit(f"依赖缺失（galbot_sdk 或同目录工具）：{e}")
 
-# （种类, 参数）——与用户 12-02 真机手动七连完全一致
+# （种类, 参数）——12-02 用户真机定案两步版（七步交替版已废弃）
 STEPS = [
-    ("turn", dict(angle=-15.0)),                    # 1. 顺时针 15°（绕左端门轴）
-    ("back", dict(distance=0.02, tcp_speed=0.03)),  # 2. 组件后方退 2cm
-    ("turn", dict(angle=-5.0)),                     # 3. 顺时针 5°
-    ("lat",  dict(distance=0.06, tcp_speed=0.02)),  # 4. 组件右横移 6cm
-    ("turn", dict(angle=-5.0)),                     # 5. 顺时针 5°
-    ("back", dict(distance=0.02, tcp_speed=0.03)),  # 6. 组件后方退 2cm
-    # 7. 右横移 10cm —— 12-02 用户要求暂不启用（需要时取消下行注释）
-    # ("lat",  dict(distance=0.10, tcp_speed=0.02)),
+    ("turn", dict(angle=-20.0)),                    # 1. 顺时针 20°（绕左端门轴）
+    ("lat",  dict(distance=0.06, tcp_speed=0.02)),  # 2. 组件右横移 6cm
 ]
 CHAINS = ("right_arm", "left_arm")
 STEP_TAG = {"turn": "转身", "back": "后退", "fwd": "前进",
