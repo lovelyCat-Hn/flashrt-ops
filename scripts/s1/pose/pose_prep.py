@@ -70,9 +70,9 @@ def main():
                          "上限 100，10 会滑件）")
     ap.add_argument("--close-pct", type=float, default=None,
                     help="④ 闭合目标行程百分比 0-100（默认 0=全闭 7mm 憋住件持续施压）")
-    ap.add_argument("--close-effort", type=float, default=30.0,
-                    help="④ 持续闭合夹持力上限 N·m（默认 30；头文件上限 100，"
-                         "12-02 实测 10 夹钣金件会滑）")
+    ap.add_argument("--close-effort", type=float, default=100.0,
+                    help="④⑤ 持续闭合夹持力上限 N·m（默认 100=12-02 真机验证"
+                         "配方；头文件上限 100，10 会滑件）")
     ap.add_argument("--close-hold", type=float, default=5.0,
                     help="④ 到目标后保持秒数（-1=持续到 Ctrl-C；默认 5）")
     args = ap.parse_args()
