@@ -1,18 +1,17 @@
-"""第一步·朝向对齐（2026-12-01 定稿）：转误差大的爪去对齐误差小的爪，
-一轮完成。基准爪 = 仰角误差（vs pick_1_warm，即"水平误差"）最小者，
-全程冻结；动爪原地自转（位置零位移）到目标朝向。
+"""第一步·朝向对齐（2026-12-02 定稿）：预抓取默认 = lateral 绝对对齐——
+两爪开口轴（夹爪 y 轴=用户视觉朝向）各自直接转到 ±y 向水平（取较近者、
+仰角归零），双爪同一进度同步到达。无"基准爪"概念：目标不是另一只爪的
+当前朝向（相对对齐会把误差小的带向误差大的，12-02 用户实测否决），而是
+草稿图定义的绝对标准（开口轴沿横向水平）。
 
-match（默认）：目标 = 基准爪当前朝向——一轮转完两爪朝向平行、件两端
-零拧劲；两爪共同朝向保留基准爪的既有偏差（对件轴不严格垂直）。
-axis：两爪都转到 ⊥ 两末端连线（严格关于连线轴对称，需两轮各自修）。
+lateral（默认）：委托 sync_rotate 的开口轴靠齐实现（原地转腕、位置锁死）。
+match：目标 = 基准爪当前朝向（相对对齐，历史行为；基准=仰角误差 vs
+pick_1_warm 最小者）。
+axis：两爪都转到 ⊥ 两末端连线（严格关于连线轴对称）。
 mirror：yaw_动 = −yaw_基准（关于机器人正前方镜像，旧版）。
 
-- 位置全程锁死（零平移、零 z 位移），只绕自身竖直轴转 yaw；
-- 仰角在 yaw 旋转下不变（R_z 不改 z 分量）——本步不修仰角差；
-- 基准爪：match/mirror/central 按仰角误差最小者；axis 按 ⊥ 轴偏差最小者。
-
 用法（PYTHONPATH=/data/galbot/lib flash_pyrt311）：
-  python align_yaw.py --dry-run   # 打印两爪朝向/基准/旋转方案
+  python align_yaw.py --dry-run   # 打印两爪开口轴偏差/旋转方案
   python align_yaw.py             # 执行（回车确认）
 也可被 pose_prep.py 链式调用（run()，共用同一 SDK 会话）。
 """
@@ -239,12 +238,14 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
 
 
 def main():
-    ap = argparse.ArgumentParser(description="朝向对齐：match/axis/mirror/central 四模式")
-    ap.add_argument("--mode", choices=["match", "axis", "mirror", "central"], default="match",
-                    help="match= 动爪对齐到基准爪当前朝向（一轮，默认）；"
+    ap = argparse.ArgumentParser(description="朝向对齐：lateral（预抓取默认）/match/axis/mirror/central")
+    ap.add_argument("--mode", choices=["lateral", "match", "axis", "mirror", "central"],
+                    default="lateral",
+                    help="lateral= 两爪开口轴各自绝对对齐 ±y 向水平（预抓取默认，草稿图"
+                         "定稿 12-02：无基准爪概念，双爪各修各的小角同步到达）；"
+                         "match= 动爪对齐到基准爪当前朝向（相对对齐，历史行为）；"
                          "axis= 两爪都转到⊥两末端连线（严格轴对称，需两轮）；"
-                         "mirror= yaw_动=−yaw_基准（关于机器人正前方镜像）；"
-                         "central= yaw_动=yaw_基准+180°（朝向向量相反）")
+                         "mirror= yaw_动=−yaw_基准；central= yaw_动=yaw_基准+180°")
     ap.add_argument("--samples", type=int, default=30, help="插值点数（默认 30=1s @30Hz）")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", action="store_true")
@@ -258,6 +259,21 @@ def main():
     ap.add_argument("--grip-speed", type=float, default=0.15, help="爪速度帽 m/s（默认 0.15）")
     ap.add_argument("--grip-effort", type=float, default=10.0, help="爪夹持力上限 N·m（上限 100）")
     args = ap.parse_args()
+
+    if args.mode == "lateral":
+        # 预抓取绝对对齐（草稿图 12-02 定稿）：开口轴→±y 水平，双爪各自小修。
+        # 委托 sync_rotate.run（其第②段即同款逻辑；函数级 import 避免循环依赖）。
+        import sync_rotate
+        robot, motion = GalbotRobot(), GalbotMotion()
+        try:
+            if not robot.init(set()) or not motion.init():
+                print("✗ init 失败"); return 2
+            return sync_rotate.run(robot, motion, samples=args.samples,
+                                   yes=args.yes, dry_run=args.dry_run)
+        finally:
+            robot.request_shutdown()
+            robot.wait_for_shutdown()
+            robot.destroy()
 
     grip = None
     if args.grip_pct is not None:
