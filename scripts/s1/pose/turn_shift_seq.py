@@ -40,7 +40,7 @@ except ImportError as e:
 # （种类, 参数）——12-02 用户真机定案两步版（七步交替版已废弃）
 STEPS = [
     ("turn", dict(angle=-20.0)),                    # 1. 顺时针 20°（绕左端门轴）
-    ("lat",  dict(distance=0.06, tcp_speed=0.02)),  # 2. 组件右横移 6cm
+    ("lat",  dict(distance=0.07, tcp_speed=0.02)),  # 2. 组件右横移 7cm
 ]
 CHAINS = ("right_arm", "left_arm")
 STEP_TAG = {"turn": "转身", "back": "后退", "fwd": "前进",
