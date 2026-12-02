@@ -12,8 +12,9 @@
   lat   = retract --dir right --own-frame（组件自己的"右"横移）
 
 用法（flash_pyrt311 环境）：
-  python turn_shift_seq.py --dry-run     # 七步全部只规划（零运动）
+  python turn_shift_seq.py --dry-run     # 全部步骤只规划（零运动）
   python turn_shift_seq.py               # 一次确认后全链自动执行
+  python turn_shift_seq.py --reverse     # 自动取逆倒序，逐步复原
 """
 from __future__ import annotations
 
@@ -45,7 +46,8 @@ STEPS = [
     ("lat",  dict(distance=0.06, tcp_speed=0.02)),  # 4. 组件右横移 6cm
     ("turn", dict(angle=-5.0)),                     # 5. 顺时针 5°
     ("back", dict(distance=0.02, tcp_speed=0.03)),  # 6. 组件后方退 2cm
-    ("lat",  dict(distance=0.10, tcp_speed=0.02)),  # 7. 组件右横移 10cm
+    # 7. 右横移 10cm —— 12-02 用户要求暂不启用（需要时取消下行注释）
+    # ("lat",  dict(distance=0.10, tcp_speed=0.02)),
 ]
 CHAINS = ("right_arm", "left_arm")
 STEP_TAG = {"turn": "转身", "back": "后退", "fwd": "前进",
