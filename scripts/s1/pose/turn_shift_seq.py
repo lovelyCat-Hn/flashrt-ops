@@ -48,7 +48,26 @@ STEPS = [
     ("lat",  dict(distance=0.10, tcp_speed=0.02)),  # 7. 组件右横移 10cm
 ]
 CHAINS = ("right_arm", "left_arm")
-STEP_TAG = {"turn": "转身", "back": "后退", "lat": "右横移"}
+STEP_TAG = {"turn": "转身", "back": "后退", "fwd": "前进",
+            "lat": "右横移", "latL": "左横移"}
+
+
+def reverse_steps(steps):
+    """正向序列 → 逆序逆向序列：turn 取反、back↔fwd、右移↔左移。
+    每步现读现算，逆向逐步展开后回到正向起点（θ=90° 标准平面）。"""
+    inv = []
+    for kind, kw in reversed(steps):
+        if kind == "turn":
+            k2 = dict(kw)
+            k2["angle"] = -kw["angle"]
+            inv.append(("turn", k2))
+        elif kind == "back":
+            inv.append(("fwd", dict(kw)))
+        elif kind == "lat":
+            inv.append(("latL", dict(kw)))
+        else:
+            raise ValueError(f"未知步骤种类 {kind}")
+    return inv
 
 
 def line_summary(motion):
@@ -75,11 +94,13 @@ def line_summary(motion):
           f"中点 [{mid[0]:+.4f}, {mid[1]:+.4f}, {mid[2]:+.4f}]")
 
 
-def run_seq(robot, motion, *, grip=None, yes=False, dry_run=False):
-    """单 SDK 会话串联 STEPS；任一步 rc≠0 立即停链。调用方管理 init/shutdown。"""
-    total = len(STEPS)
+def run_seq(robot, motion, *, steps=None, grip=None, yes=False, dry_run=False):
+    """单 SDK 会话串联 steps（正向或 reverse_steps 的逆向）；任一步 rc≠0 立即停链。
+    调用方管理 init/shutdown。"""
+    steps = STEPS if steps is None else steps
+    total = len(steps)
     print(f"序列共 {total} 步：")
-    for i, (kind, kw) in enumerate(STEPS, 1):
+    for i, (kind, kw) in enumerate(steps, 1):
         extra = ""
         if kind == "turn":
             extra = f"{kw['angle']:+.1f}°"
@@ -90,7 +111,9 @@ def run_seq(robot, motion, *, grip=None, yes=False, dry_run=False):
         print(f"挤压通道：全程 {grip[0]*1000:.1f}mm / effort {grip[2]:.0f}"
               + ("（dry-run 不下发）" if dry_run else ""))
     if not yes and not dry_run:
-        input("⚠ 起点必须为 pose_prep 链尾。确认后回车开始全链…")
+        start_hint = ("起点必须为正向序列终点（转角+平移完成态）" if steps is not STEPS
+                      else "起点必须为 pose_prep 链尾")
+        input(f"⚠ {start_hint}。确认后回车开始全链…")
 
     if not dry_run:
         for c in CHAINS:                      # 幂等：先确保臂控制器就绪
@@ -101,7 +124,7 @@ def run_seq(robot, motion, *, grip=None, yes=False, dry_run=False):
                 print(f"✗ {c} start 失败，中止", file=sys.stderr)
                 return 6
 
-    for i, (kind, kw) in enumerate(STEPS, 1):
+    for i, (kind, kw) in enumerate(steps, 1):
         print(f"\n{'─' * 52}\n─ 步骤 {i}/{total}·{STEP_TAG[kind]}\n{'─' * 52}", flush=True)
         if kind == "turn":
             rc = sync_turn.run(robot, motion, grip=grip, pivot="left",
@@ -109,8 +132,16 @@ def run_seq(robot, motion, *, grip=None, yes=False, dry_run=False):
         elif kind == "back":
             rc = retract_arms_sync.run(robot, motion, grip=grip,
                                        yes=True, dry_run=dry_run, **kw)
-        else:                                 # lat：组件自己的右
+        elif kind == "fwd":
+            rc = retract_arms_sync.run(robot, motion, move_dir="forward",
+                                       own_frame=True, grip=grip,
+                                       yes=True, dry_run=dry_run, **kw)
+        elif kind == "lat":
             rc = retract_arms_sync.run(robot, motion, move_dir="right",
+                                       own_frame=True, grip=grip,
+                                       yes=True, dry_run=dry_run, **kw)
+        else:                                 # latL：组件自己的左
+            rc = retract_arms_sync.run(robot, motion, move_dir="left",
                                        own_frame=True, grip=grip,
                                        yes=True, dry_run=dry_run, **kw)
         if rc != 0:
@@ -127,8 +158,10 @@ def run_seq(robot, motion, *, grip=None, yes=False, dry_run=False):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="第6步序列：三次转身+后退/横移交替（单会话）")
-    ap.add_argument("--dry-run", action="store_true", help="七步全部只规划，不运动")
+    ap = argparse.ArgumentParser(description="第6步序列：三次转身+后退/横移交替（单会话；--reverse 逐步复原）")
+    ap.add_argument("--reverse", action="store_true",
+                    help="反向复原：自动从 STEPS 取逆倒序（转身取反/后退↔前进/右移↔左移）")
+    ap.add_argument("--dry-run", action="store_true", help="全部只规划，不运动")
     ap.add_argument("--yes", action="store_true", help="跳过回车确认")
     ap.add_argument("--grip-pct", type=float, default=1.0,
                     help="全程双爪挤压行程百分比 0-100（默认 1；给 100=保持全开）")
@@ -155,7 +188,9 @@ def main():
         if not motion.init():
             print("✗ motion init 失败（service_motion_plan 没跑？）"); return 2
         time.sleep(1)
-        return run_seq(robot, motion, grip=grip, yes=args.yes, dry_run=args.dry_run)
+        steps = reverse_steps(STEPS) if args.reverse else STEPS
+        return run_seq(robot, motion, steps=steps, grip=grip,
+                       yes=args.yes, dry_run=args.dry_run)
     finally:
         robot.request_shutdown()
         robot.wait_for_shutdown()
