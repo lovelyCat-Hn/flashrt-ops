@@ -4,13 +4,15 @@
   ③ center_arms.run  对中（两末端中点 y → 0，对齐机器人中线）
   ④ grip_close.run   夹爪持续闭合（防钣金件下滑，到目标宽度后保持施压）
   ⑤ retract_arms_sync.run 同步后退到标准平面（--retract-to 档位 FK 出目标
-     x 平面，距离自动算，默认 retract_front；带挤压通道）
+     x 平面，距离自动算，默认 retract_front；挤压沿用④终态夹紧=
+     闭合目标宽度+close-effort，全程保持收紧）
 SDK 只 init/shutdown 一次（不每阶段重启解释器）；姿态全实时读取现算；
 任一阶段 rc≠0 立即停链，不带着坏状态继续。restore 不含在内——需要可
 重复起点时先手动复位再跑本工具。
 poses.yaml `tcp_offset:` 对 ①② 自动生效（12-02：接触点按真实夹持中心
-计算，旋转基准=夹持点）；挤压配方默认=12-02 真机验证版（1% 行程 +
-effort 60，①②③⑤ 全程保持防滑）。
+计算，旋转基准=夹持点）；挤压分两档：①②③=轻预压（默认 1% 行程 +
+effort 60，12-02 真机验证版）；④⑤=终态夹紧（闭合目标宽度 +
+close-effort，⑤ 后退全程持续重发不掉力）。
 
 用法（flash_pyrt311 环境）：
   python pose_prep.py --dry-run      # 五阶段依次干跑（零运动，看各段方案）
@@ -118,8 +120,14 @@ def main():
                 kw["hold"] = args.close_hold
             elif fn is retract_arms_sync.run:
                 kw = {"to_pose": args.retract_to, "tcp_speed": args.retract_speed}
-                if grip is not None:
-                    kw["grip"] = grip
+                # ⑤ 挤压沿用 ④ 终态夹紧（宽度=闭合目标、effort=close_effort）——
+                # 不是 ①②③ 的轻预压档；进程内持续重发，爪力全程不掉
+                cw = grip_close.W_MIN
+                if args.close_pct is not None:
+                    pct = max(0.0, min(100.0, args.close_pct))
+                    cw = (grip_close.W_MIN
+                          + pct / 100.0 * (grip_close.W_MAX - grip_close.W_MIN))
+                kw["grip"] = (cw, 0.005, args.close_effort)
             elif grip is not None:
                 kw["grip"] = grip
             rc = fn(robot, motion, yes=True, dry_run=args.dry_run, **kw)
