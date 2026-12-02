@@ -208,13 +208,25 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
         # 固定臂 7 关节实值（下发表的恒值段）
         fixed_q = np.array(q14[7:] if fixed == "left_arm" else q14[:7])
 
-        # 夹取点弧补偿（带件防甩尾，12-02）：接触点 = EE + R·(0, ±d, 0)。原地转
-        # yaw 时接触点本会扫 d·δ 的弧，经刚性件放大成对面爪处的甩动=撬出件；
-        # 令 EE 反向绕"钉死的接触点"走弧，接触点全程不动（残余仅开口轴相对
-        # 件的 δ 拧转）。右臂接触点在本地 +y 侧、左臂在 −y 侧（镜像安装）。
+        # 夹取点弧补偿（带件防甩尾，12-02）：接触点 = EE + R·tcp_offset（法兰系
+        # 三维偏移，poses.yaml 顶层 tcp_offset 每爪配置——用户量"法兰原点到实际
+        # 夹持中心"填入；contact_offset 为其 y 向实验叠加量）。原地转 yaw 时接触
+        # 点本会扫弧撬件；令 EE 反向绕"钉死的接触点"走弧，接触点全程不动。
         sgn = 1.0 if moving == "right_arm" else -1.0
-        r_loc = np.array([0.0, sgn * contact_offset, 0.0])
+        tcp = {"right_arm": [0.0, 0.0, 0.0], "left_arm": [0.0, 0.0, 0.0]}
+        try:
+            t = yaml.safe_load(POSES.read_text(encoding="utf-8")).get("tcp_offset") or {}
+            for c in ("right_arm", "left_arm"):
+                if c in t:
+                    tcp[c] = [float(v) for v in list(t[c])[:3]]
+        except Exception:
+            pass
+        r_loc = np.array(tcp[moving][:3], dtype=float)
+        r_loc[1] += sgn * contact_offset
         P_c = ee[moving][0:3] + quat_to_R(ee[moving][3:7]) @ r_loc
+        if np.linalg.norm(r_loc) > 1e-6:
+            print(f"TCP 偏移（法兰系 mm）= [{r_loc[0]*1000:.0f}, {r_loc[1]*1000:.0f}, "
+                  f"{r_loc[2]*1000:.0f}]  接触点按此模型钉死")
         if contact_offset > 0:
             print(f"夹取点弧补偿：d={contact_offset*1000:.0f}mm  EE 将反向绕接触点走 "
                   f"~{contact_offset * abs(math.radians(delta)) * 1000:.0f}mm 小弧"
@@ -334,9 +346,9 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--contact-offset", type=float, default=0.0,
-                    help="0=EE 原点锁死（默认：两末端空间距离恒定，12-02 定案）；"
-                         ">0=夹取点弧补偿偏距 m（接触点钉死但末端原点距离会变，"
-                         "右臂本地 +y/左臂本地 −y）")
+                    help="0=EE 原点锁死（默认：两末端空间距离恒定）；"
+                         ">0=在 poses.yaml 的 tcp_offset 基础上沿开口方向叠加实验偏距 m"
+                         "（接触点钉死但末端原点距离会变）")
     ap.add_argument("--grip-pct", type=float, default=None,
                     help="对齐全程双爪挤压，行程百分比 0-100（0%%=全闭 7mm；防滑）")
     ap.add_argument("--grip-width", type=float, default=None,
