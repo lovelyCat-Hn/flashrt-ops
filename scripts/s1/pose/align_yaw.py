@@ -1,14 +1,14 @@
 """第一步·朝向对齐（2026-12-02 定稿，带件首选）：match 默认——只动开口轴
 偏差大的爪，偏差小的爪冻结为参考；动爪开口轴（夹爪 y 轴=用户视觉朝向）
-转到 ±y 向水平（绝对标准，草稿图定稿），带夹取点弧补偿（接触点钉死，
-不把件从对面爪里撬出）。
+对齐到基准爪的开口轴朝向（终态双爪平行=件两端零拧），带夹取点弧补偿
+（接触点钉死，不把件从对面爪里撬出）。
 
-match（默认）：绝对标准 ±y 水平 + 单爪修正 + 弧补偿。冻结判据=开口轴
-偏离 ±y 水平较小者（12-02 修订：旧版用仰角误差 vs pick_1_warm 且目标=
-基准爪当前朝向，实测会"误差小的向误差大的对齐"）。
+match（默认）：目标=基准爪当前开口轴朝向（相对对齐）。冻结判据=开口轴
+偏离 ±y 水平较小者（12-02 修订：旧版仰角误差 vs pick_1_warm 的尺子会选
+错基准爪）。⚠ 目标不可用绝对 ±y：带件时终态两爪不平行=件残留拧转
+（12-02 实测复盘）；绝对 ±y 只适用于合爪前空手阶段（--mode lateral）。
 lateral：双爪各自转 ±y 水平（空手用——双爪同动带件会卡死）。
-axis/mirror/central：历史模式（axis 需两轮；mirror 机器人轴镜像；
-central 已弃用）。
+axis/mirror/central：历史模式。
 
 用法（PYTHONPATH=/data/galbot/lib flash_pyrt311）：
   python align_yaw.py --dry-run   # 打印两爪开口轴偏差/旋转方案
@@ -135,11 +135,10 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
             fixed = min(errs, key=errs.get)               # 仰角误差小者冻结（mirror/central 旧口径）
         moving = "left_arm" if fixed == "right_arm" else "right_arm"
         if mode == "match":
-            # 绝对标准（草稿图 12-02）：动爪开口轴 → 最近 ±y 水平；基准爪全程冻结
-            t90 = 90.0 if abs(norm180(90.0 - ay_yaw[moving])) <= \
-                abs(norm180(-90.0 - ay_yaw[moving])) else -90.0
-            target_yaw = t90
-            delta = norm180(t90 - ay_yaw[moving])
+            # 动爪对齐到基准爪当前开口轴朝向（终态双爪平行=件两端零拧）；
+            # 绝对 ±y 目标会让终态两爪不平行=件残留拧转（12-02 带件实测复盘）
+            target_yaw = norm180(ay_yaw[fixed])
+            delta = norm180(target_yaw - ay_yaw[moving])
         elif mode == "axis":
             # ⊥ 连线方向取与当前 yaw 最近的代表（避免 180° 翻转）
             alt = norm180(perp + 180.0)
@@ -154,8 +153,9 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
         # 大角度自转自动加密采样（~1°/点，30Hz 下腕速 ≈30°/s）
         n = max(n, int(abs(delta)) + 1)
         if mode == "match":
-            print(f"\n模式 = match（绝对标准：开口轴 → ±y 水平）  基准爪 = {fixed}"
-                  f"（开口轴偏差 {dev_lat[fixed]:+.2f}°，冻结）")
+            print(f"\n模式 = match（目标=基准爪开口轴朝向，终态双爪平行件零拧）"
+                  f"  基准爪 = {fixed}（开口轴偏差 {dev_lat[fixed]:+.2f}°，"
+                  f"yaw {ay_yaw[fixed]:+.1f}°，冻结）")
             print(f"动爪   = {moving}  开口轴偏差 {dev_lat[moving]:+.2f}°"
                   f"  yaw {ay_yaw[moving]:+.1f}° → {target_yaw:+.1f}°  原地自转 {delta:+.1f}°")
         elif mode == "axis":
