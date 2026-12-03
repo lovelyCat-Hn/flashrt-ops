@@ -12,8 +12,9 @@ SDK 只 init/shutdown 一次（不每阶段重启解释器）；姿态全实时�
 重复起点时先手动复位再跑本工具。
 poses.yaml `tcp_offset:` 对 ①② 自动生效（12-02：接触点按真实夹持中心
 计算，旋转基准=夹持点）；挤压分两档：①②③=轻预压（默认 1% 行程 +
-effort 60，12-02 真机验证版）；④⑤⑥=终态夹紧（闭合目标宽度 +
-close-effort，后退/序列全程持续重发不掉力）。
+effort 60，12-02 真机验证版）；④=终态闭合+hold 3s，**④ 完成后启动
+全程夹爪保持线程（20Hz 重发终态夹紧，补上各阶段规划期的力衰减窗口，
+--no-grip-hold 关；关闭时⑤⑥ 自带通道重发）**。
 
 用法（flash_pyrt311 环境）：
   python pose_prep.py --dry-run      # 六阶段依次干跑（零运动，看各段方案）
@@ -26,6 +27,8 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -49,6 +52,43 @@ STAGES = [
     ("同步后退到标准平面", retract_arms_sync.run),
     ("第六步·转身+横移序列", turn_shift_seq.run_seq),
 ]
+
+
+class GripHolder(threading.Thread):
+    """全程夹爪保持线程（12-03）：④闭稳后启动，20Hz 持续重发终态夹紧
+    指令直到链尾——补上各阶段规划期（指令流静默）的力衰减窗口。启动后
+    ⑤⑥ 不再自带 grip 通道（单发送者，避免同会话双线程并发写爪）。"""
+
+    def __init__(self, robot, width, speed, effort, hz=20.0):
+        super().__init__(daemon=True)
+        self.robot = robot
+        self.width = float(width)
+        self.speed = float(speed)
+        self.effort = float(effort)
+        self.hz = hz
+        self.stop_ev = threading.Event()
+        self.err = None
+
+    def run(self):
+        nxt = time.perf_counter()
+        while not self.stop_ev.is_set():
+            try:
+                grip_close.send_width(self.robot, self.width, self.speed, self.effort)
+            except Exception as exc:
+                self.err = str(exc)
+                print(f"\n⚠ 夹爪保持线程下发失败：{exc}（停止保持）", file=sys.stderr,
+                      flush=True)
+                break
+            nxt += 1.0 / self.hz
+            slp = nxt - time.perf_counter()
+            if slp > 0:
+                time.sleep(slp)
+            else:
+                nxt = time.perf_counter()          # 迟到重锚
+
+    def stop(self):
+        self.stop_ev.set()
+        self.join(timeout=2.0)
 
 
 def main():
@@ -82,6 +122,10 @@ def main():
     ap.add_argument("--close-hold", type=float, default=3.0,
                     help="④ 到目标后保持秒数（-1=持续到 Ctrl-C；默认 3，用户定案"
                          "——夹稳物理 ~1.7s，链内⑤⑥每拍重发无缝接管）")
+    ap.add_argument("--no-grip-hold", action="store_true",
+                    help="不启动④后的全程夹爪保持线程（默认开：20Hz 持续重发"
+                         "终态夹紧，补上各阶段规划期的力衰减窗口；⑤⑥ 届时"
+                         "不再自带 grip 通道）")
     args = ap.parse_args()
 
     grip = None
@@ -121,6 +165,7 @@ def main():
               + "。确认无遮挡、急停可及后回车…")
 
     robot, motion = GalbotRobot(), GalbotMotion()
+    holder = None
     try:
         if not robot.init(set()):
             print("✗ robot init 失败"); return 2
@@ -139,13 +184,13 @@ def main():
                 kw["hold"] = args.close_hold
             elif fn is retract_arms_sync.run:
                 kw = {"to_pose": args.retract_to, "tcp_speed": args.retract_speed}
-                # ⑤ 挤压沿用 ④ 终态夹紧（宽度=闭合目标、effort=close_effort）——
-                # 不是 ①②③ 的轻预压档；进程内持续重发，爪力全程不掉
-                kw["grip"] = (close_w, 0.005, args.close_effort)
+                if holder is None:
+                    # 无保持线程时才由⑤自带挤压（终态夹紧档）
+                    kw["grip"] = (close_w, 0.005, args.close_effort)
             elif fn is turn_shift_seq.run_seq:
-                # ⑥ 同样沿用终态夹紧（两步：转身 −16° 绕左端门轴 + 组件右横移 7cm）
-                kw = {"steps": turn_shift_seq.STEPS,
-                      "grip": (close_w, 0.005, args.close_effort)}
+                kw = {"steps": turn_shift_seq.STEPS}
+                if holder is None:
+                    kw["grip"] = (close_w, 0.005, args.close_effort)
             elif grip is not None:
                 kw["grip"] = grip
             rc = fn(robot, motion, yes=True, dry_run=args.dry_run,
@@ -154,10 +199,20 @@ def main():
                 print(f"\n✗ 阶段失败（rc={rc}）：{title}，停链不继续", file=sys.stderr)
                 return rc
             print(f"── {title} 完成 ✓", flush=True)
+            if fn is grip_close.run and rc == 0 and not args.dry_run \
+                    and not args.no_grip_hold:
+                holder = GripHolder(robot, close_w, 0.005, args.close_effort)
+                holder.start()
+                print(f"── 夹爪全程保持线程已启动（{close_w*1000:.1f}mm/"
+                      f"effort {args.close_effort:.0f} @20Hz；⑤⑥规划期也保持，"
+                      "不再自带 grip 通道）", flush=True)
 
         print(f"\n全链 {len(stages)} 阶段完成 ✓")
         return 0
     finally:
+        if holder is not None:
+            holder.stop()
+            print("── 夹爪保持线程已停止（脚本退出后爪力自然卸载）", flush=True)
         robot.request_shutdown()
         robot.wait_for_shutdown()
         robot.destroy()
