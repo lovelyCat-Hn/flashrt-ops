@@ -32,11 +32,11 @@ MAX_OFFSET = 0.30  # 安全上限：偏移超过此值须 --yes 才执行
 
 
 def run(robot, motion, *, tol=TOL, tcp_speed=0.02, max_offset=MAX_OFFSET,
-        yes=False, dry_run=False, grip=None):
+        yes=False, dry_run=False, grip=None, settle=True):
     """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
     grip=(width, speed, effort) 时运动全程双爪按该宽度同批下发（保持挤压防滑）。"""
     try:
-        time.sleep(1)
+        time.sleep(1.0 if settle else 0.2)
 
         ee = {c: read_ee(motion, c) for c in ("right_arm", "left_arm")}
         for c in ee:
@@ -74,7 +74,7 @@ def run(robot, motion, *, tol=TOL, tcp_speed=0.02, max_offset=MAX_OFFSET,
         rc = stream_table(robot, table, dt, grip=grip)
         if rc:
             return rc
-        time.sleep(0.5)
+        time.sleep(0.5 if settle else 0.25)
 
         fin = {c: read_ee(motion, c) for c in ("right_arm", "left_arm")}
         fin_y = (fin["right_arm"][1] + fin["left_arm"][1]) / 2.0

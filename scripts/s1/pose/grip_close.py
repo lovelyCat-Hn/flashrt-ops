@@ -52,10 +52,10 @@ def send_width(robot, width, speed, effort):
 
 
 def run(robot, motion, *, target=W_MIN, speed=0.005, hold=5.0, effort=DEFAULT_EFFORT,
-        start_width=None, yes=False, dry_run=False):
+        start_width=None, yes=False, dry_run=False, settle=True):
     """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。"""
     try:
-        time.sleep(0.5)
+        time.sleep(0.5 if settle else 0.2)
         cur = {}
         for name in GRIP_NAMES:
             g = robot.get_gripper_state(name)

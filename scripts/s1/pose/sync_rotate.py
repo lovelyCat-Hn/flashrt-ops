@@ -57,12 +57,13 @@ def rot_z_xy(xy, center, ang):
                      center[1] + rel[0] * sa + rel[1] * ca])
 
 
-def run(robot, motion, *, samples=45, yaw_target="auto", yes=False, dry_run=False, grip=None):
+def run(robot, motion, *, samples=45, yaw_target="auto", yes=False, dry_run=False, grip=None,
+        settle=True):
     """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
     grip=(width, speed, effort) 时运动全程双爪按该宽度同批下发（保持挤压防滑）。"""
     n = max(2, samples)
     try:
-        time.sleep(1)
+        time.sleep(1.0 if settle else 0.2)
 
         ee = {c: read_ee(motion, c) for c in ("right_arm", "left_arm")}
         # TCP 偏移（12-02，与 align_yaw 同源）：poses.yaml tcp_offset 非零时
@@ -204,7 +205,7 @@ def run(robot, motion, *, samples=45, yaw_target="auto", yes=False, dry_run=Fals
         rc = stream_table(robot, samples, 1.0 / HZ, grip=grip)
         if rc:
             return rc
-        time.sleep(0.5)
+        time.sleep(0.5 if settle else 0.25)
 
         fin = {c: read_ee(motion, c) for c in ("right_arm", "left_arm")}
         finC = {c: fin[c][0:3] + quat_to_R(fin[c][3:7] / np.linalg.norm(fin[c][3:7]))

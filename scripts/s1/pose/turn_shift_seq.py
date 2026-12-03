@@ -89,7 +89,8 @@ def line_summary(motion):
           f"中点 [{mid[0]:+.4f}, {mid[1]:+.4f}, {mid[2]:+.4f}]")
 
 
-def run_seq(robot, motion, *, steps=None, grip=None, yes=False, dry_run=False):
+def run_seq(robot, motion, *, steps=None, grip=None, yes=False, dry_run=False,
+            settle=True):
     """单 SDK 会话串联 steps（正向或 reverse_steps 的逆向）；任一步 rc≠0 立即停链。
     调用方管理 init/shutdown。"""
     steps = STEPS if steps is None else steps
@@ -123,28 +124,28 @@ def run_seq(robot, motion, *, steps=None, grip=None, yes=False, dry_run=False):
         print(f"\n{'─' * 52}\n─ 步骤 {i}/{total}·{STEP_TAG[kind]}\n{'─' * 52}", flush=True)
         if kind == "turn":
             rc = sync_turn.run(robot, motion, grip=grip, pivot="left",
-                               yes=True, dry_run=dry_run, **kw)
+                               yes=True, dry_run=dry_run, settle=settle, **kw)
         elif kind == "back":
             rc = retract_arms_sync.run(robot, motion, grip=grip,
-                                       yes=True, dry_run=dry_run, **kw)
+                                       yes=True, dry_run=dry_run, settle=settle, **kw)
         elif kind == "fwd":
             rc = retract_arms_sync.run(robot, motion, move_dir="forward",
                                        own_frame=True, grip=grip,
-                                       yes=True, dry_run=dry_run, **kw)
+                                       yes=True, dry_run=dry_run, settle=settle, **kw)
         elif kind == "lat":
             rc = retract_arms_sync.run(robot, motion, move_dir="right",
                                        own_frame=True, grip=grip,
-                                       yes=True, dry_run=dry_run, **kw)
+                                       yes=True, dry_run=dry_run, settle=settle, **kw)
         else:                                 # latL：组件自己的左
             rc = retract_arms_sync.run(robot, motion, move_dir="left",
                                        own_frame=True, grip=grip,
-                                       yes=True, dry_run=dry_run, **kw)
+                                       yes=True, dry_run=dry_run, settle=settle, **kw)
         if rc != 0:
             print(f"\n✗ 步骤 {i} 失败（rc={rc}），停链不继续", file=sys.stderr)
             return rc
         print(f"─ 步骤 {i} 完成 ✓", flush=True)
         if not dry_run:
-            time.sleep(0.3)                   # 步间缓冲，末点走稳
+            time.sleep(0.3 if settle else 0.15)   # 步间缓冲，末点走稳
 
     print(f"\n全链 {total} 步完成 ✓")
     if not dry_run:
@@ -182,7 +183,7 @@ def main():
             print("✗ robot init 失败"); return 2
         if not motion.init():
             print("✗ motion init 失败（service_motion_plan 没跑？）"); return 2
-        time.sleep(1)
+        time.sleep(1.0 if settle else 0.2)
         steps = reverse_steps(STEPS) if args.reverse else STEPS
         return run_seq(robot, motion, steps=steps, grip=grip,
                        yes=args.yes, dry_run=args.dry_run)

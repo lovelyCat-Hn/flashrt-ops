@@ -215,13 +215,13 @@ def stream_table(robot, table, dt, grip=None):
 
 def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
         move_dir=None, own_frame=False, to_pose=None, grip=None,
-        yes=False, dry_run=False):
+        yes=False, dry_run=False, settle=True):
     """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
     to_pose=poses.yaml 档位名：距离自动算——档位关节 FK 出目标 x 平面，回撤到
     两末端所在 x 与目标平面重合（pose_prep 后的标准收尾，12-02 用户定案）。
     grip=(width, speed, effort) 时运动全程双爪挤压防滑。"""
     try:
-        time.sleep(1)
+        time.sleep(1.0 if settle else 0.2)
 
         cur = {c: read_ee(motion, c) for c in CHAINS}
         print("当前末端（base_link）：")
@@ -320,7 +320,7 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
         print("\n下发中…")
         rc = stream_table(robot, table, dt, grip=grip)
 
-        time.sleep(0.5)                           # 末点走完
+        time.sleep(0.5 if settle else 0.25)       # 末点走完
         if rc:
             return rc
         fin = {c: read_ee(motion, c) for c in CHAINS}

@@ -84,14 +84,14 @@ def ik_chain(motion, c, t_a, q_a, t_b, depth):
 
 
 def run(robot, motion, *, angle=-4.0, samples=45, grip=None, pivot="left",
-        yes=False, dry_run=False):
+        yes=False, dry_run=False, settle=True):
     """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
     angle 单位度，正=俯视逆时针/负=俯视顺时针；pivot="left"=绕左臂夹持点
     （门轴）/"center"=绕两夹持点中点；grip=(width, speed, effort) 时
     运动全程双爪按该宽度挤压（保持夹紧防滑）。"""
     n = max(2, samples)
     try:
-        time.sleep(1)
+        time.sleep(1.0 if settle else 0.2)
 
         ee = {c: read_ee(motion, c) for c in CHAINS}
         # TCP 偏移（与 sync_rotate 同源）：基准=真实夹持点 EE+R·tcp
@@ -233,7 +233,7 @@ def run(robot, motion, *, angle=-4.0, samples=45, grip=None, pivot="left",
         rc = stream_table(robot, samples_tab, 1.0 / HZ, grip=grip)
         if rc:
             return rc
-        time.sleep(0.5)
+        time.sleep(0.5 if settle else 0.25)
 
         fin = {c: read_ee(motion, c) for c in CHAINS}
         finq = {c: fin[c][3:7] / np.linalg.norm(fin[c][3:7]) for c in CHAINS}

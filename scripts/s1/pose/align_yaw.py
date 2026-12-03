@@ -90,7 +90,7 @@ def norm180(a):
 
 
 def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, grip=None,
-        contact_offset=0.0):
+        contact_offset=0.0, settle=True):
     """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
     grip=(width, speed, effort) 时运动全程双爪按该宽度同批下发（保持挤压防滑）。
     contact_offset=0（默认，12-02 用户定案）：EE 原点锁死=两末端空间距离恒定；
@@ -100,7 +100,7 @@ def run(robot, motion, *, mode="match", samples=30, yes=False, dry_run=False, gr
     rec = {"mode": mode, "contact_offset": contact_offset,
            "grip": None if grip is None else list(grip), "before": None, "rc": None}
     try:
-        time.sleep(1)
+        time.sleep(1.0 if settle else 0.2)
 
         ee, yaws, elevs, errs = {}, {}, {}, {}
         legacy = mode in ("mirror", "central")

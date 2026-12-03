@@ -147,7 +147,8 @@ def main():
                       "grip": (close_w, 0.005, args.close_effort)}
             elif grip is not None:
                 kw["grip"] = grip
-            rc = fn(robot, motion, yes=True, dry_run=args.dry_run, **kw)
+            rc = fn(robot, motion, yes=True, dry_run=args.dry_run,
+                    settle=False, **kw)   # 链式：单跑用的 1s 稳定延时压缩到 0.2s
             if rc != 0:
                 print(f"\n✗ 阶段失败（rc={rc}）：{title}，停链不继续", file=sys.stderr)
                 return rc
