@@ -110,16 +110,22 @@ def snapshot_rows():
         return None
 
 
-def restore_arms_stream(pose, group_plan, speed=0.5, dry_run=False, yes=False):
+def restore_arms_stream(pose, group_plan, speed=0.5, dry_run=False, yes=False,
+                        robot=None):
     """双臂关节流同步复位（12-02）：14 关节一条 30Hz 单流同时到位，替代
-    restore_pose.sh 逐组慢复位。smoothstep 速度规划，到位后回读校验。"""
+    restore_pose.sh 逐组慢复位。smoothstep 速度规划，到位后回读校验。
+    robot=None 时自建会话并销毁；传入外部会话则不管理生命周期（mirror
+    子命令单会话贯穿用——destroy 后立即重 init 会失败，12-03 实证）。"""
     from galbot_sdk.s1 import GalbotRobot          # 懒加载：show/extract 不依赖 SDK
     from retract_arms_sync import stream_table     # 同目录工具链同款下发
 
-    robot = GalbotRobot()
-    try:
+    own = robot is None
+    if own:
+        robot = GalbotRobot()
         if not robot.init(set()):
-            print("✗ robot init 失败"); return 2
+            print("✗ robot init 失败")
+            return 2
+    try:
         names_all = [f"right_arm_joint{i}" for i in range(1, 8)] + \
                     [f"left_arm_joint{i}" for i in range(1, 8)]
         q0 = np.array(robot.get_joint_positions(joint_names=names_all), dtype=float)
@@ -162,9 +168,10 @@ def restore_arms_stream(pose, group_plan, speed=0.5, dry_run=False, yes=False):
         print("复位 " + ("合格 ✓" if ok else "⚠ 超差 >20mrad，检查"))
         return 0 if ok else 5
     finally:
-        robot.request_shutdown()
-        robot.wait_for_shutdown()
-        robot.destroy()
+        if own:
+            robot.request_shutdown()
+            robot.wait_for_shutdown()
+            robot.destroy()
 
 
 def main():
@@ -190,6 +197,14 @@ def main():
                    help="双臂流式复位的关节速度 rad/s（默认 0.5）")
     p.add_argument("--yes", action="store_true", help="跳过回车确认")
     p.add_argument("--sh", action="store_true", help="强制走旧 restore_pose.sh 逐组路径")
+
+    p = sub.add_parser("mirror",
+                       help="单臂镜像：一臂关节值取负对齐另一臂（pose.json 对称关系，固定臂不动）")
+    p.add_argument("--to", choices=["left", "right"], default="left",
+                   help="被镜像的臂（默认 left=左臂对齐到右臂的镜像位，右臂保持不动）")
+    p.add_argument("--speed", type=float, default=0.3, help="关节速度 rad/s（默认 0.3）")
+    p.add_argument("--dry-run", action="store_true", help="只打印方案，不运动")
+    p.add_argument("--yes", action="store_true", help="跳过回车确认")
 
     args = ap.parse_args()
     data = load_lib()
@@ -228,6 +243,42 @@ def main():
                   f"右臂j1={d['right_arm'][0]:+.3f}  "
                   f"爪=[{d['grippers'][0]:.3f},{d['grippers'][1]:.3f}]")
         return 0
+
+    if args.cmd == "mirror":
+        if GalbotRobot is None:
+            print("缺 galbot_sdk：PYTHONPATH=/data/galbot/lib 再跑", file=sys.stderr)
+            return 1
+        names = [f"right_arm_joint{i}" for i in range(1, 8)] + \
+                [f"left_arm_joint{i}" for i in range(1, 8)]
+        robot = GalbotRobot()
+        try:
+            if not robot.init(set()):
+                print("✗ robot init 失败", file=sys.stderr)
+                return 2
+            q = np.array(robot.get_joint_positions(joint_names=names), dtype=float)
+            qr, ql = q[:7], q[7:]
+            if args.to == "left":
+                src, plan = qr, ["left_arm"]
+                pose = {"right_arm": qr.tolist(), "left_arm": (-qr).tolist()}
+                tgt = -qr
+            else:
+                src, plan = ql, ["right_arm"]
+                pose = {"left_arm": ql.tolist(), "right_arm": (-ql).tolist()}
+                tgt = -ql
+            moving = "left_arm" if args.to == "left" else "right_arm"
+            fixed = "right_arm" if args.to == "left" else "left_arm"
+            print(f"镜像：{moving} ← −({fixed} 当前值)")
+            print(f"  {fixed:9s} [{' '.join(f'{v:+.4f}' for v in src)}]（保持不动）")
+            print(f"  {moving:9s} 目标 [{' '.join(f'{v:+.4f}' for v in tgt)}]")
+            if not args.dry_run and not args.yes:
+                input(f"⚠ {moving} 将移动到镜像位（大范围单臂动作）。"
+                      "确认双臂空手（带件禁用）、无遮挡、急停可及后回车…")
+            return restore_arms_stream(pose, plan, speed=args.speed,
+                                       dry_run=args.dry_run, yes=True, robot=robot)
+        finally:
+            robot.request_shutdown()
+            robot.wait_for_shutdown()
+            robot.destroy()
 
     if args.cmd in ("extract", "restore"):
         if args.name not in data["poses"]:
