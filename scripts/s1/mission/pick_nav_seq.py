@@ -2,7 +2,7 @@
 
   ① restore pose_1203b   双臂收拢（行车姿态，restore 只动双臂）
   ② go pick_1            底盘导航（pns_point.do_go：地图一致性闸+可达闸+到位判据）
-  ③ restore pose_1203    双臂复位到抓取姿态
+  ③ restore pick_pre     双臂复位到预抓取姿态（含躯干高度 0.342）
 
 实现：**单 SDK 会话进程内串联**（官方 pyi：destroy 后同进程不可重 init=
 一生一会话）——12-03 用户反馈子进程版步间间隔长，重写。导航会话复用
@@ -35,7 +35,7 @@ import pns_point                       # noqa: E402  尾部 __main__ 护栏，im
 from pose_lib import load_lib, restore_arms_stream   # noqa: E402
 
 POSE_TUCKED = "pose_1203b"
-POSE_GRASP = "pose_1203"
+POSE_GRASP = "pick_pre"
 NAV_RC = {0: "成功", 2: "初始化或定位失败", 3: "不可达未下发", 4: "未到位",
           5: "控制器切换失败", 6: "标签不存在", 7: "点位文件损坏", 8: "地图不一致"}
 ARM_SPEED = 0.5                        # 臂关节流速度 rad/s（与 restore 默认一致）
