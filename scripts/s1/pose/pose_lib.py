@@ -221,6 +221,8 @@ def main():
         prev_use = data["poses"].get(args.name, {}).get("use")
         if prev_use:
             section = {"use": prev_use, **section}   # 覆盖快照时保留用途标注
+        else:
+            section = {"use": ["right_arm", "left_arm"], **section}  # 新建默认双臂（restore 不动 torso/head）
         data["poses"][args.name] = section
         save_lib(data)
         print(f"已保存 {args.name}{old} → {POSES}")
