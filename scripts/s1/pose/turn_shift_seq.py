@@ -37,9 +37,10 @@ try:
 except ImportError as e:
     raise SystemExit(f"依赖缺失（galbot_sdk 或同目录工具）：{e}")
 
-# （种类, 参数）——12-02 用户真机定案两步版（七步交替版已废弃）
+# （种类, 参数）——12-03 用户定案：转身 16°（−20 在伸展构型下 j2/j4 顶限位，
+# 16° 一次过余量足；横移 7cm）
 STEPS = [
-    ("turn", dict(angle=-20.0)),                    # 1. 顺时针 20°（绕左端门轴）
+    ("turn", dict(angle=-16.0)),                    # 1. 顺时针 16°（绕左端门轴）
     ("lat",  dict(distance=0.07, tcp_speed=0.02)),  # 2. 组件右横移 7cm
 ]
 CHAINS = ("right_arm", "left_arm")
@@ -183,7 +184,7 @@ def main():
             print("✗ robot init 失败"); return 2
         if not motion.init():
             print("✗ motion init 失败（service_motion_plan 没跑？）"); return 2
-        time.sleep(1.0 if settle else 0.2)
+        time.sleep(1.0)                       # 单跑入口稳定延时（settle 由 run_seq 管）
         steps = reverse_steps(STEPS) if args.reverse else STEPS
         return run_seq(robot, motion, steps=steps, grip=grip,
                        yes=args.yes, dry_run=args.dry_run)

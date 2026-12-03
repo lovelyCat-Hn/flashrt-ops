@@ -5,7 +5,7 @@
   ④ grip_close.run   夹爪持续闭合（防钣金件下滑，到目标宽度后保持施压）
   ⑤ retract_arms_sync.run 同步后退到标准平面（--retract-to 档位 FK 出目标
      x 平面，距离自动算，默认 retract_front；挤压沿用④终态夹紧）
-  ⑥ turn_shift_seq.run_seq 第6步序列（转身 −20° 绕左端门轴 + 组件右横移
+  ⑥ turn_shift_seq.run_seq 第6步序列（转身 −16° 绕左端门轴 + 组件右横移
      7cm，两步定案版；挤压沿用④终态；--skip-turn-shift 关）
 SDK 只 init/shutdown 一次（不每阶段重启解释器）；姿态全实时读取现算；
 任一阶段 rc≠0 立即停链，不带着坏状态继续。restore 不含在内——需要可
@@ -143,7 +143,7 @@ def main():
                 # 不是 ①②③ 的轻预压档；进程内持续重发，爪力全程不掉
                 kw["grip"] = (close_w, 0.005, args.close_effort)
             elif fn is turn_shift_seq.run_seq:
-                # ⑥ 同样沿用终态夹紧（两步：转身 −20° 绕左端门轴 + 组件右横移 7cm）
+                # ⑥ 同样沿用终态夹紧（两步：转身 −16° 绕左端门轴 + 组件右横移 7cm）
                 kw = {"steps": turn_shift_seq.STEPS,
                       "grip": (close_w, 0.005, args.close_effort)}
             elif grip is not None:
