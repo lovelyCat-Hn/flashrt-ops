@@ -47,6 +47,40 @@ SPAN_TOL = 0.002       # 夹持点距形变守卫 m
 JOINT_STEP_CAP = 0.05
 ANG_TOL = 0.2          # 度，已到位判据
 CHAINS = ("right_arm", "left_arm")
+BISECT_DEPTH = 3                      # 解跳变二分层数（3 层=局部加密至 ~8×）
+
+
+def nlerp_quat(qa, qb, t):
+    """四元数归一化线性插值（相邻网格点角差 <1°，nlerp 误差可忽略）。"""
+    qa = qa / np.linalg.norm(qa)
+    qb = qb / np.linalg.norm(qb)
+    if float(np.dot(qa, qb)) < 0.0:
+        qb = -qb
+    qm = qa + (qb - qa) * t
+    return qm / np.linalg.norm(qm)
+
+
+def ik_chain(motion, c, t_a, q_a, t_b, depth):
+    """从解 q_a（对应 EE 目标 t_a）出发连续解到目标 t_b（7 维 [pos,quat]）。
+    相邻解跳变 >JOINT_STEP_CAP 时在目标空间二分插中间点递归——数值性翻支
+    在细分辨率下消失；depth 用尽仍跳变=真解分支不连通，返回 None。"""
+    q, errm = ik_with_retry(motion, c, t_b, q_a, check_step=False)
+    if q is None:
+        return None, errm
+    if float(np.abs(q - q_a).max()) <= JOINT_STEP_CAP:
+        return [q], None
+    if depth <= 0:
+        return None, f"二分 {BISECT_DEPTH} 层后仍跳变 " \
+                     f"{float(np.abs(q - q_a).max()):.3f}rad（真翻支）"
+    t_m = np.concatenate([(t_a[:3] + t_b[:3]) / 2.0,
+                          nlerp_quat(t_a[3:7], t_b[3:7], 0.5)])
+    left, err = ik_chain(motion, c, t_a, q_a, t_m, depth - 1)
+    if left is None:
+        return None, err
+    right, err = ik_chain(motion, c, t_m, left[-1], t_b, depth - 1)
+    if right is None:
+        return None, err
+    return left + right, None
 
 
 def run(robot, motion, *, angle=-4.0, samples=45, grip=None, pivot="left",
@@ -109,15 +143,18 @@ def run(robot, motion, *, angle=-4.0, samples=45, grip=None, pivot="left",
             print("已到位（|角度|<0.2°），无需动作。")
             return 0
 
-        # 同步插值（零运动规划）：全刚体——位置绕中点竖轴旋转 + 姿态随件转
+        # 同步插值（零运动规划）：全刚体——位置绕中点竖轴旋转 + 姿态随件转；
+        # 解跳变自动二分细化（ik_chain）：中间解进下发表（流更细不更粗），
+        # 网格点保留全套 FK 守卫，二分中间点走同一路径由 z/间距守卫覆盖
         q0 = {c: ee[c][3:7] / np.linalg.norm(ee[c][3:7]) for c in CHAINS}
-        n = max(n, int(abs(d)) + 1)
-        q_prev, samples_tab = {}, []
+        n = max(n, int(abs(d) * 4) + 1)        # 大转角加密 ~0.25°/点
+        q_prev, tgt_prev = {}, {}
+        samples_tab = []
         pos_err_max = z_err_max = span_err_max = j_step_max = 0.0
         for i in range(1, n + 1):
             t = i / n
             ang = math.radians(d) * t
-            row = []
+            row, row_G = {}, {}
             for c in CHAINS:
                 xy = rot_z_xy(base[c][0:2], center[0:2], ang)
                 G_t = np.array([xy[0], xy[1], base[c][2]])
@@ -127,36 +164,50 @@ def run(robot, motion, *, angle=-4.0, samples=45, grip=None, pivot="left",
                 r_loc = np.array(tcp[c], dtype=float)
                 ee_t = G_t - quat_to_R(qt) @ r_loc      # EE 反向补偿：夹持点走刚体弧
                 tgt = np.concatenate([ee_t, qt])
-                q, errm = ik_with_retry(motion, c, tgt, q_prev.get(c))
-                if q is None:
-                    raise RuntimeError(f"{c}@{i}/{n} {errm}")
-                if c in q_prev:
-                    step = float(np.abs(q - q_prev[c]).max())
-                    j_step_max = max(j_step_max, step)
-                    if step > JOINT_STEP_CAP:
-                        raise RuntimeError(f"解跳变 {c}@{i}/{n}: {step:.3f}rad")
-                st2, fk = motion.forward_kinematics(
-                    f"{c}_end_effector_mount_link", "base_link", {c: q.tolist()})
-                if st2 != gm.MotionStatus.SUCCESS:
-                    raise RuntimeError(f"FK 失败 {c}@{i}/{n}")
-                fkv = np.array(fk, dtype=float)
-                G = fkv[0:3] + quat_to_R(fkv[3:7] / np.linalg.norm(fkv[3:7])) @ r_loc
-                ze = abs(G[2] - base[c][2])
-                z_err_max = max(z_err_max, ze)
-                if ze > Z_TOL:
-                    raise RuntimeError(f"z 位移超差 {c}@{i}/{n}: {ze*1000:.1f}mm")
-                spane = abs(float(np.linalg.norm(G - base[("left_arm" if c == "right_arm"
-                                                           else "right_arm")])) - span0)
-                span_err_max = max(span_err_max, spane)
-                if spane > SPAN_TOL:
-                    raise RuntimeError(f"{bp}距形变 {c}@{i}/{n}: {spane*1000:.1f}mm")
-                pe = float(np.linalg.norm(G - G_t))
+                if c not in q_prev:
+                    q, errm = ik_with_retry(motion, c, tgt, None)
+                    if q is None:
+                        raise RuntimeError(f"{c}@{i}/{n} {errm}")
+                    sols = [q]
+                else:
+                    sols, errm = ik_chain(motion, c, tgt_prev[c], q_prev[c],
+                                          tgt, BISECT_DEPTH)
+                    if sols is None:
+                        raise RuntimeError(f"{c}@{i}/{n} {errm}")
+                G_end = None
+                for q in sols:
+                    if c in q_prev:
+                        j_step_max = max(j_step_max, float(np.abs(q - q_prev[c]).max()))
+                    st2, fk = motion.forward_kinematics(
+                        f"{c}_end_effector_mount_link", "base_link", {c: q.tolist()})
+                    if st2 != gm.MotionStatus.SUCCESS:
+                        raise RuntimeError(f"FK 失败 {c}@{i}/{n}")
+                    fkv = np.array(fk, dtype=float)
+                    G_end = fkv[0:3] + quat_to_R(
+                        fkv[3:7] / np.linalg.norm(fkv[3:7])) @ r_loc
+                    ze = abs(G_end[2] - base[c][2])
+                    z_err_max = max(z_err_max, ze)
+                    if ze > Z_TOL:
+                        raise RuntimeError(f"z 位移超差 {c}@{i}/{n}: {ze*1000:.1f}mm")
+                    spane = abs(float(np.linalg.norm(
+                        G_end - base[("left_arm" if c == "right_arm"
+                                      else "right_arm")])) - span0)
+                    span_err_max = max(span_err_max, spane)
+                    if spane > SPAN_TOL:
+                        raise RuntimeError(f"{bp}距形变 {c}@{i}/{n}: {spane*1000:.1f}mm")
+                    q_prev[c] = q
+                row[c], row_G[c] = sols, G_end
+                tgt_prev[c] = tgt
+                pe = float(np.linalg.norm(G_end - G_t))
                 pos_err_max = max(pos_err_max, pe)
                 if pe > POS_TOL:
                     raise RuntimeError(f"位置误差 {c}@{i}/{n}: {pe*1000:.1f}mm")
-                q_prev[c] = q
-                row.append(q)
-            samples_tab.append(np.concatenate([row[0], row[1]]))   # 右7 + 左7
+            # 双臂本格解数可能不同（二分只在单臂发生）：短侧末解保持逐拍补齐
+            k = max(len(row["right_arm"]), len(row["left_arm"]))
+            ra = row["right_arm"] + [row["right_arm"][-1]] * (k - len(row["right_arm"]))
+            la = row["left_arm"] + [row["left_arm"][-1]] * (k - len(row["left_arm"]))
+            for jr, jl in zip(ra, la):
+                samples_tab.append(np.concatenate([jr, jl]))   # 右7 + 左7
 
         print(f"规划完成：{n} 点 @30Hz（{n/30:.1f}s）  z 误差峰值 {z_err_max*1000:.2f}mm  "
               f"{bp}距形变峰值 {span_err_max*1000:.2f}mm  位置误差峰值 {pos_err_max*1000:.2f}mm  "

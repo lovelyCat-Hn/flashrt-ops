@@ -56,7 +56,8 @@ def quat_to_R(q):
                      [2*(x*z-y*w),   2*(y*z+x*w),   1-2*(x*x+y*y)]])
 
 
-def ik_with_retry(motion, chain, tgt, seed):
+def ik_with_retry(motion, chain, tgt, seed, check_step=True):
+    # check_step=False：跳变的解原样返回，由调用方二分细化（sync_turn 用）
     last = None
     for _ in range(3):
         st, sol = motion.inverse_kinematics(
@@ -68,7 +69,7 @@ def ik_with_retry(motion, chain, tgt, seed):
             last = f"IK 失败: {motion.status_to_string(st)}"
             continue
         q = np.array(sol[chain], dtype=float)
-        if seed is not None:
+        if check_step and seed is not None:
             step = float(np.abs(q - seed).max())
             if step > JOINT_STEP_CAP:
                 last = f"解跳变 {step:.3f}rad（j{int(np.abs(q-seed).argmax())+1}）"
