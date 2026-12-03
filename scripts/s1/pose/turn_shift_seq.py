@@ -37,10 +37,10 @@ try:
 except ImportError as e:
     raise SystemExit(f"依赖缺失（galbot_sdk 或同目录工具）：{e}")
 
-# （种类, 参数）——12-03 用户定案：转身 16°（−20 在伸展构型下 j2/j4 顶限位，
-# 16° 一次过余量足；横移 7cm）
+# （种类, 参数）——12-03 用户定案：转身 10° + 右横移 7cm（−16° 后横移会令
+# 右臂 j4 顶限位不可行；−10°+7cm 干跑一次过余量足）
 STEPS = [
-    ("turn", dict(angle=-16.0)),                    # 1. 顺时针 16°（绕左端门轴）
+    ("turn", dict(angle=-10.0)),                    # 1. 顺时针 10°（绕左端门轴）
     ("lat",  dict(distance=0.07, tcp_speed=0.02)),  # 2. 组件右横移 7cm
 ]
 CHAINS = ("right_arm", "left_arm")
