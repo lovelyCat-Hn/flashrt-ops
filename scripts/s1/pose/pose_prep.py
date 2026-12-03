@@ -79,9 +79,9 @@ def main():
     ap.add_argument("--close-effort", type=float, default=100.0,
                     help="④⑤ 持续闭合夹持力上限 N·m（默认 100=12-02 真机验证"
                          "配方；头文件上限 100，10 会滑件）")
-    ap.add_argument("--close-hold", type=float, default=2.0,
-                    help="④ 到目标后保持秒数（-1=持续到 Ctrl-C；默认 2——夹稳"
-                         "物理只需 ~1.7s，链内⑤⑥每拍重发无缝接管，5s 是冗余）")
+    ap.add_argument("--close-hold", type=float, default=3.0,
+                    help="④ 到目标后保持秒数（-1=持续到 Ctrl-C；默认 3，用户定案"
+                         "——夹稳物理 ~1.7s，链内⑤⑥每拍重发无缝接管）")
     args = ap.parse_args()
 
     grip = None
