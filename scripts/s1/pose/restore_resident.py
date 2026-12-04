@@ -54,9 +54,9 @@ def read_key(timeout=0.4):
 
 
 def restore_torso(robot, torso_val):
-    """torso SDK 直控（s1_warm 同款 blocking 限速 0.2 m/s）。"""
-    st_a = robot.acquire_controller("torso_pvt_ctrl")
-    print(f"[torso] acquire torso_pvt_ctrl → {st_a}", flush=True)
+    """torso SDK 直控（s1_warm 同款 blocking 限速 0.2 m/s）。
+    控制器无需 acquire（真机实证 acquire torso_pvt_ctrl=INVALID_INPUT，
+    start torso 直接 SUCCESS）。"""
     st_s = robot.start_controller("torso")
     print(f"[torso] start torso → {st_s}", flush=True)
     if not str(st_s).startswith("ControlStatus.SUCCESS"):
@@ -74,16 +74,17 @@ def restore_torso(robot, torso_val):
 
 
 def release_all(robot):
-    """复位后归还控制器权限（摇操方可直接接管）。"""
+    """复位后归还控制器权限（摇操方可直接接管）。
+    ⚠ release_controller 收组名（"right_arm"）非 ctrl 全名——传 ctrl 全名
+    =INVALID_INPUT（12-04 真机实证）。"""
     for g in ARMS + ("torso",) + GRIPS:
         try:
             print(f"[ctrl] stop {g} → {robot.stop_controller(g)}", flush=True)
         except Exception:
             pass
-    for c in tuple(f"{g}_pvt_ctrl" for g in ARMS) + \
-            ("torso_pvt_ctrl",) + GRIP_CTRLS:
+    for g in ARMS + ("torso",) + GRIPS:
         try:
-            print(f"[ctrl] release {c} → {robot.release_controller(c)}", flush=True)
+            print(f"[ctrl] release {g} → {robot.release_controller(g)}", flush=True)
         except Exception:
             pass
 
@@ -146,6 +147,12 @@ def do_restore(robot, motion, pose, args):
     return 5
 
 
+def print_prompt(args):
+    print(f"[worker] 按 回车/空格/r 复位 {args.pose}（张爪 "
+          f"{args.open_width*1000:.1f}mm → 向心收到半距 "
+          f"{args.center_target*1000:.0f}mm → 复位），q 退出", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description="复位常驻 worker（张爪→向心脱件→复位）")
     ap.add_argument("--pose", default="pick_pre", help="复位目标档位（默认 pick_pre）")
@@ -180,9 +187,8 @@ def main():
     if not motion.init():
         print("✗ motion init 失败（service_motion_plan 没跑？）", file=sys.stderr)
         return 2
-    print(f"[worker] 会话就绪（常驻）：按 回车/空格/r 复位 {args.pose}"
-          f"（张爪 {args.open_width*1000:.1f}mm → 向心收到半距 "
-          f"{args.center_target*1000:.0f}mm → 复位），q 退出", flush=True)
+    print("[worker] 会话就绪（常驻）", flush=True)
+    print_prompt(args)
     rc = 0
     try:
         if args.once:
@@ -196,6 +202,7 @@ def main():
                     break
                 if k in ("\n", "\r", " ", "r", "R"):
                     rc = do_restore(robot, motion, pose, args)
+                    print_prompt(args)
     except KeyboardInterrupt:
         print("\n[worker] 退出", file=sys.stderr)
     finally:
