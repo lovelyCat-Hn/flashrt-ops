@@ -306,13 +306,20 @@ def main():
         else:
             group_plan = [None]   # 不带 --group = 全量恢复（含爪）
 
+        # 双臂组抽出来走 14 关节同步流（12-04 修：use 含 torso 时旧逻辑整包
+        # 掉进 sh 逐组路径=双臂一前一后单独恢复），其余组仍按顺序走 sh
+        arm_groups = [g for g in group_plan if g in ("right_arm", "left_arm")]
+        other_groups = [g for g in group_plan if g not in ("right_arm", "left_arm")]
+
         print(f"恢复 {args.name}，组序：{' → '.join(g or '全量' for g in group_plan)}"
               + ("（dry-run）" if args.dry_run else ""))
-        if not args.sh and all(g in ("right_arm", "left_arm") for g in group_plan):
-            # 双臂组 → 关节流同步复位（12-02：一条 14 关节流同时到位，快于逐组 sh）
-            return restore_arms_stream(pose, group_plan, speed=args.speed,
-                                       dry_run=args.dry_run, yes=args.yes)
-        for g in group_plan:
+        if not args.sh and arm_groups:
+            # 双臂 → 关节流同步复位（一条 14 关节流同时到位，快于逐组 sh）
+            rc = restore_arms_stream(pose, arm_groups, speed=args.speed,
+                                     dry_run=args.dry_run, yes=args.yes)
+            if rc != 0:
+                return rc
+        for g in other_groups:
             cmd = [str(RESTORE_SH)]
             if args.dry_run:
                 cmd += ["--dry-run"]        # restore_pose.sh 只认首位
