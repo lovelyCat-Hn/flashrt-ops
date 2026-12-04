@@ -313,24 +313,81 @@ def main():
 
         print(f"恢复 {args.name}，组序：{' → '.join(g or '全量' for g in group_plan)}"
               + ("（dry-run）" if args.dry_run else ""))
-        if not args.sh and arm_groups:
-            # 双臂 → 关节流同步复位（一条 14 关节流同时到位，快于逐组 sh）
-            rc = restore_arms_stream(pose, arm_groups, speed=args.speed,
-                                     dry_run=args.dry_run, yes=args.yes)
-            if rc != 0:
-                return rc
-        for g in other_groups:
-            cmd = [str(RESTORE_SH)]
-            if args.dry_run:
-                cmd += ["--dry-run"]        # restore_pose.sh 只认首位
-            if g:
-                cmd += ["--group", g]
-            cmd += [str(out)]
-            print("+", " ".join(cmd), flush=True)
-            rc = subprocess.call(cmd)
-            if rc != 0:
-                print(f"✗ {g or '全量'} 恢复失败（rc={rc}），后续组中止", file=sys.stderr)
-                return rc
+        # 单 SDK 会话贯穿（12-04）：臂流+torso 直控共用一会话（destroy 后
+        # 同进程不可重 init）
+        need_sdk = not args.sh and not args.dry_run and \
+            (bool(arm_groups) or "torso" in other_groups)
+        robot = None
+        try:
+            if need_sdk:
+                if GalbotRobot is None:
+                    print("缺 galbot_sdk：PYTHONPATH=/data/galbot/lib 再跑",
+                          file=sys.stderr)
+                    return 1
+                robot = GalbotRobot()
+                if not robot.init(set()):
+                    print("✗ robot init 失败", file=sys.stderr)
+                    return 2
+            if not args.sh and arm_groups:
+                # 双臂 → 关节流同步复位（一条 14 关节流同时到位，快于逐组 sh）
+                rc = restore_arms_stream(pose, arm_groups, speed=args.speed,
+                                         dry_run=args.dry_run, yes=args.yes,
+                                         robot=robot)
+                if rc != 0:
+                    return rc
+            torso_sdk_done = False
+            if not args.sh and not args.dry_run and "torso" in other_groups \
+                    and "torso" in pose:
+                # torso SDK 快速复位（s1_warm 同款 blocking 限速 0.2，省去
+                # restore_pose.sh 逐组慢路径）；控制器两级尝试，失败回退 sh
+                for acq_name in ("torso_pvt_ctrl", None):
+                    try:
+                        if acq_name:
+                            st_a = robot.acquire_controller(acq_name)
+                            print(f"[torso] acquire {acq_name} → {st_a}")
+                        st_s = robot.start_controller("torso")
+                        print(f"[torso] start torso → {st_s}")
+                        if not str(st_s).startswith("ControlStatus.SUCCESS"):
+                            continue
+                        st = robot.set_joint_positions(
+                            [float(pose["torso"][0])],
+                            joint_names=["torso_lift_joint1"],
+                            is_blocking=True, speed_rad_s=0.2, timeout_s=45.0)
+                        print(f"[torso] SDK 快速复位 → {st}")
+                        if str(st).startswith("ControlStatus.SUCCESS"):
+                            cur = robot.get_joint_positions(
+                                joint_names=["torso_lift_joint1"])
+                            err = abs(float(cur[0]) - float(pose["torso"][0])) * 1000
+                            print(f"  torso 到位误差 {err:.1f} mm")
+                            torso_sdk_done = err <= 5.0
+                        break
+                    except Exception as exc:
+                        print(f"[torso] SDK 快速路径异常（{acq_name}）：{exc}",
+                              file=sys.stderr)
+                if not torso_sdk_done:
+                    print("[torso] SDK 快速路径未成，回退 restore_pose.sh",
+                          file=sys.stderr)
+            for g in other_groups:
+                if g == "torso" and torso_sdk_done:
+                    print("── torso 已由 SDK 快速路径复位，跳过 sh")
+                    continue
+                cmd = [str(RESTORE_SH)]
+                if args.dry_run:
+                    cmd += ["--dry-run"]        # restore_pose.sh 只认首位
+                if g:
+                    cmd += ["--group", g]
+                cmd += [str(out)]
+                print("+", " ".join(cmd), flush=True)
+                rc = subprocess.call(cmd)
+                if rc != 0:
+                    print(f"✗ {g or '全量'} 恢复失败（rc={rc}），后续组中止",
+                          file=sys.stderr)
+                    return rc
+        finally:
+            if robot is not None:
+                robot.request_shutdown()
+                robot.wait_for_shutdown()
+                robot.destroy()
         return 0
 
 
