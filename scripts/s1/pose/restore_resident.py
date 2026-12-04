@@ -2,8 +2,8 @@
 
 数采人员摇操结束后免冷启动一键复位。按键触发序列：
   预① 同步张开双爪（默认 80% 行程=89.4mm，--open-pct 调）
-  预② 双臂各向装配中点收拢（默认 20cm，--center-dist 调；爪距收 2×）
-  复位 双臂 14 关节同步流 + torso SDK 直控 → pick_pre（~3.5s）
+  预② 双臂各向装配中点收拢到半距 25cm（--center-target 调；与预①并行）
+  复位 双臂 14 关节同步流 + torso SDK 直控 → pick_pre
 
 设计约束（不影响摇操）：空闲零指令零占用；触发时才 acquire+start 控制器；
 完成后 stop+release 归还权限；摇操栈占控制器时 acquire 失败=报错不动作。
@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import select
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -96,7 +97,7 @@ def open_grippers(robot, width, effort=10.0, seconds=2.0):
     nxt = time.perf_counter()
     t0 = nxt
     while time.perf_counter() - t0 < seconds:
-        send_width(robot, width, 0.05, effort)
+        send_width(robot, width, 0.1, effort)
         nxt += 0.05
         slp = nxt - time.perf_counter()
         if slp > 0:
@@ -111,15 +112,19 @@ def open_grippers(robot, width, effort=10.0, seconds=2.0):
 
 def do_restore(robot, motion, pose, args):
     t0 = time.monotonic()
+    th = None
     if not args.no_pre:
-        print("─ 预复位①：同步张开双爪", flush=True)
-        open_grippers(robot, args.open_width)
-        print("─ 预复位②：双臂向中心收拢（脱件）", flush=True)
+        # 预①张爪与预②向心收拢并行（爪线程独立组接口，臂收拢走主线程）
+        print("─ 预复位：张爪 ∥ 向心收拢（并行）", flush=True)
+        th = threading.Thread(target=open_grippers,
+                              args=(robot, args.open_width), daemon=True)
+        th.start()
         import retract_arms_sync
         rc = retract_arms_sync.run(robot, motion, move_dir="center",
                                    center_target=args.center_target,
-                                   tcp_speed=0.02, yes=True,
+                                   tcp_speed=0.05, yes=True,
                                    settle=False)
+        th.join(timeout=6.0)
         if rc != 0:
             print(f"✗ 向心收拢失败 rc={rc}（不执行复位，保持现状）", file=sys.stderr)
             release_all(robot)
@@ -147,9 +152,9 @@ def main():
     ap.add_argument("--speed", type=float, default=0.5, help="双臂流关节速度 rad/s（默认 0.5）")
     ap.add_argument("--open-pct", type=float, default=80.0,
                     help="预复位①张爪行程百分比 0-100（默认 80=89.4mm，用户定案）")
-    ap.add_argument("--center-target", type=float, default=0.10,
-                    help="预复位②收拢目标半距：每爪距装配中点 X m（默认 0.10="
-                         "终态爪距 20cm）；已在目标内则不动（防碰撞）")
+    ap.add_argument("--center-target", type=float, default=0.25,
+                    help="预复位②收拢目标半距：每爪距装配中点 X m（默认 0.25="
+                         "终态爪距 50cm，用户定案）；已在目标内则不动（防碰撞）")
     ap.add_argument("--no-pre", action="store_true",
                     help="跳过张爪+向心收拢（手上无件时）")
     ap.add_argument("--once", action="store_true", help="复位一次后退出（测试用）")

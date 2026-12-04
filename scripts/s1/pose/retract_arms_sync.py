@@ -427,9 +427,9 @@ def main():
                     help="base 系运动方向（微调用；back=后退, right=−y, left=+y）。"
                          "指定后双臂沿该轴刚体平移，优先于 --own-dir；"
                          "center=向心收拢（张爪脱件用，配 --center-target）")
-    ap.add_argument("--center-target", type=float, default=0.10,
-                    help="center 模式目标半距：每爪距装配中点 X m（默认 0.10="
-                         "终态爪距 20cm）；已更近则不动（防碰撞）")
+    ap.add_argument("--center-target", type=float, default=0.25,
+                    help="center 模式目标半距：每爪距装配中点 X m（默认 0.25="
+                         "终态爪距 50cm，用户定案）；已更近则不动（防碰撞）")
     ap.add_argument("--own-frame", action="store_true",
                     help="--dir 方向按组件当前朝向解释（随 sync_turn 转身旋转；"
                          "默认=base 系固定方向不随转）")
