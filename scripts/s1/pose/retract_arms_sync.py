@@ -40,6 +40,12 @@ try:
 except ImportError:
     raise SystemExit("缺 galbot_sdk：PYTHONPATH=/data/galbot/lib 再跑")
 
+try:                                   # 同目录公共层（解跳变二分）
+    sys.path.insert(0, __file__.rsplit("/", 1)[0])
+    from align_level import BISECT_DEPTH, ik_chain
+except ImportError as e:
+    raise SystemExit(f"缺同目录 align_level：{e}")
+
 CHAINS = ("right_arm", "left_arm")
 ARM_NAMES = [f"right_arm_joint{i}" for i in range(1, 8)] + \
             [f"left_arm_joint{i}" for i in range(1, 8)]
@@ -98,16 +104,27 @@ def ik_with_retry(motion, chain, tgt, seed):
     return None, last
 
 
-def plan(motion, cur, dist, tcp_speed, common_dir, move_vec=None):
+def plan(motion, cur, dist, tcp_speed, common_dir, move_vec=None, center=False):
     """两臂直线采样 + 逐点 IK（带种子/重试/连续性/z 检查）→ 14 关节采样表。
 
     common_dir=True：双臂沿同一矢量运动 = 刚体平移，爪间距数学上严格
     不变（实测每臂各自朝向退会外八收缩 ~5mm/10cm）。move_vec 非空时
     直接指定 base 系运动方向（--dir right/left/forward/back 微调用）。
+    center=True：--dir center 向心收拢——两臂各沿「EE→中点」水平方向
+    前进 dist（张爪脱件后用，爪间距收缩 2×dist）。
     """
     n = max(2, math.ceil(dist / tcp_speed * HZ))
     dt = dist / tcp_speed / n
-    if move_vec is not None:
+    if center:
+        mid = (cur["right_arm"][0:3] + cur["left_arm"][0:3]) / 2.0
+        dirs = {}
+        for c in CHAINS:
+            v = np.array([mid[0] - cur[c][0], mid[1] - cur[c][1], 0.0])
+            ln = float(np.linalg.norm(v))
+            if ln < 1e-6:
+                raise RuntimeError(f"{c} 已在装配中点，无法向心收拢")
+            dirs[c] = v / ln
+    elif move_vec is not None:
         dirs = {c: move_vec for c in CHAINS}
     else:
         own = {c: pull_dir(cur[c]) for c in CHAINS}
@@ -117,36 +134,54 @@ def plan(motion, cur, dist, tcp_speed, common_dir, move_vec=None):
             dirs = {c: v for c in CHAINS}
         else:
             dirs = own
-    q_prev = {}
+    q_prev, tgt_prev = {}, {}
     table = []
     z_err_max = 0.0
     j_step_max = 0.0
     for i in range(1, n + 1):
         s = dist * i / n
-        row = []
+        row_sols = {}
         for c in CHAINS:
             tgt = cur[c].copy()
-            if move_vec is not None:
+            if center:
+                tgt[0:3] = cur[c][0:3] + dirs[c] * s    # 向心收拢：沿 EE→中点
+            elif move_vec is not None:
                 tgt[0:3] = cur[c][0:3] + move_vec * s   # --dir 语义=运动矢量，直接加
             else:
                 tgt[0:3] = cur[c][0:3] - dirs[c] * s    # 默认回撤：pull_dir 指向料架，取负=退出
-            q, err = ik_with_retry(motion, c, tgt, q_prev.get(c))
-            if q is None:
-                raise RuntimeError(f"{c}@s={s:.3f} {err}")
-            if c in q_prev:
-                step = float(np.abs(q - q_prev[c]).max())
-                j_step_max = max(j_step_max, step)
-            st2, fk = motion.forward_kinematics(
-                f"{c}_end_effector_mount_link", "base_link", {c: q.tolist()})
-            if st2 != gm.MotionStatus.SUCCESS:
-                raise RuntimeError(f"FK 验证失败 {c}@s={s:.3f}")
-            ze = abs(float(fk[2]) - tgt[2])
-            z_err_max = max(z_err_max, ze)
-            if ze > Z_TOL:
-                raise RuntimeError(f"z 超差 {c}@s={s:.3f}: {ze*1000:.1f}mm > {Z_TOL*1000:.0f}mm")
-            q_prev[c] = q
-            row.append(q)
-        table.append(np.concatenate(row))   # 14 关节
+            if c not in q_prev:
+                q, err = ik_with_retry(motion, c, tgt, None)
+                if q is None:
+                    raise RuntimeError(f"{c}@s={s:.3f} {err}")
+                sols = [q]
+            else:
+                # 解跳变自动二分细化（12-03）：数值性翻支细分辨率下消失；
+                # 真翻支（限位墙）errm 附上一点/跳变解关节值
+                sols, err = ik_chain(motion, c, tgt_prev[c], q_prev[c],
+                                     tgt, BISECT_DEPTH)
+                if sols is None:
+                    raise RuntimeError(f"{c}@s={s:.3f} {err}")
+            for q in sols:
+                if c in q_prev:
+                    step = float(np.abs(q - q_prev[c]).max())
+                    j_step_max = max(j_step_max, step)
+                st2, fk = motion.forward_kinematics(
+                    f"{c}_end_effector_mount_link", "base_link", {c: q.tolist()})
+                if st2 != gm.MotionStatus.SUCCESS:
+                    raise RuntimeError(f"FK 验证失败 {c}@s={s:.3f}")
+                ze = abs(float(fk[2]) - tgt[2])
+                z_err_max = max(z_err_max, ze)
+                if ze > Z_TOL:
+                    raise RuntimeError(f"z 超差 {c}@s={s:.3f}: {ze*1000:.1f}mm > {Z_TOL*1000:.0f}mm")
+                q_prev[c] = q
+            row_sols[c] = sols
+            tgt_prev[c] = tgt
+        # 双臂本格解数可能不同：短侧末解保持补齐
+        k = max(len(row_sols["right_arm"]), len(row_sols["left_arm"]))
+        ra = row_sols["right_arm"] + [row_sols["right_arm"][-1]] * (k - len(row_sols["right_arm"]))
+        la = row_sols["left_arm"] + [row_sols["left_arm"][-1]] * (k - len(row_sols["left_arm"]))
+        for jr, jl in zip(ra, la):
+            table.append(np.concatenate([jr, jl]))   # 14 关节
     return table, dt, j_step_max, z_err_max, dirs
 
 
@@ -230,7 +265,8 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
 
         t0 = time.monotonic()
         move_vec = None
-        if move_dir:
+        center = move_dir == "center"
+        if move_dir and not center:
             move_vec = {"back":    np.array([-1.0, 0.0, 0.0]),
                         "forward": np.array([1.0, 0.0, 0.0]),
                         "left":    np.array([0.0, 1.0, 0.0]),
@@ -246,7 +282,9 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
                                      move_vec[0] * sa + move_vec[1] * ca, 0.0])
 
         # 方向矢量（与 plan() 内部同构，提前算——--to 需要 dirs 折算平面距离）
-        if move_vec is not None:
+        if center:
+            dirs = None                            # plan() 内按 EE→中点现算
+        elif move_vec is not None:
             dirs = {c: move_vec for c in CHAINS}
         else:
             own = {c: pull_dir(cur[c]) for c in CHAINS}
@@ -256,12 +294,22 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
                 dirs = {c: v for c in CHAINS}
             else:
                 dirs = own
-
         dist = distance
+        if center:
+            span_now = float(np.linalg.norm(
+                cur["left_arm"][0:3] - cur["right_arm"][0:3]))
+            if span_now < 2.0 * dist + 0.05:
+                print(f"✗ 当前爪距 {span_now*1000:.0f}mm 不足以向心收拢 "
+                      f"2×{dist*1000:.0f}mm（两侧各留 ≥25mm）", file=sys.stderr)
+                return 3
+
         sx = None
         if to_pose is not None:
             if dist is not None:
                 print("✗ --to 与 --distance 互斥", file=sys.stderr)
+                return 3
+            if center:
+                print("✗ --to 与 --dir center 不兼容", file=sys.stderr)
                 return 3
             lib = yaml.safe_load((Path(__file__).resolve().parent / "poses.yaml")
                                  .read_text(encoding="utf-8")).get("poses", {})
@@ -297,12 +345,15 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
 
         table, dt, j_step_max, z_err_max, dirs = plan(
             motion, cur, dist, tcp_speed,
-            common_dir=not own_dir, move_vec=move_vec)
+            common_dir=not own_dir, move_vec=move_vec, center=center)
         n = len(table)
         print(f"\n规划完成（{time.monotonic()-t0:.1f}s，零运动）：")
-        mode = (f"--dir {move_dir}" + ("（随件朝向）" if own_frame else "")
-                if move_vec is not None else
-                ("公共方向(爪距不变)" if not own_dir else "各自朝向"))
+        if center:
+            mode = f"--dir center（向中心收拢，每侧 {dist*1000:.0f}mm，爪距收 2×）"
+        else:
+            mode = (f"--dir {move_dir}" + ("（随件朝向）" if own_frame else "")
+                    if move_vec is not None else
+                    ("公共方向(爪距不变)" if not own_dir else "各自朝向"))
         if to_pose is not None:
             mode += f" → {to_pose} 平面"
         print(f"  模式={mode}  "
@@ -314,7 +365,9 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
             print("dry-run：不运动。")
             return 0
         if not yes:
-            input(f"\n⚠ 双臂将同步直线回撤 {dist:.2f}m / {n*DT:.1f}s。"
+            act = (f"双臂将向中心各收拢 {dist*1000:.0f}mm（须已张爪脱件）"
+                   if center else f"双臂将同步直线回撤 {dist:.2f}m")
+            input(f"\n⚠ {act} / {n*DT:.1f}s。"
                   "确认退出槽道无遮挡、急停可及后回车…")
 
         print("\n下发中…")
@@ -358,9 +411,10 @@ def main():
     ap.add_argument("--tcp-speed", type=float, default=TCP_SPEED, help=f"末端进给 m/s（默认 {TCP_SPEED}）")
     ap.add_argument("--own-dir", action="store_true",
                     help="各臂沿自身朝向退（默认=公共方向刚体平移，爪间距严格不变）")
-    ap.add_argument("--dir", choices=["back", "forward", "left", "right"],
+    ap.add_argument("--dir", choices=["back", "forward", "left", "right", "center"],
                     help="base 系运动方向（微调用；back=后退, right=−y, left=+y）。"
-                         "指定后双臂沿该轴刚体平移，优先于 --own-dir")
+                         "指定后双臂沿该轴刚体平移，优先于 --own-dir；"
+                         "center=两臂各沿 EE→中点收拢 dist（张爪脱件用，爪距收 2×dist）")
     ap.add_argument("--own-frame", action="store_true",
                     help="--dir 方向按组件当前朝向解释（随 sync_turn 转身旋转；"
                          "默认=base 系固定方向不随转）")

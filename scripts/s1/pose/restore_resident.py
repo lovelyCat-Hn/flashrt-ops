@@ -1,20 +1,18 @@
-"""复位常驻 worker（2026-12-04）：SDK 会话常驻，按键触发 pick_pre 复位。
+"""复位常驻 worker（2026-12-04）：SDK 会话常驻，按键触发脱件+复位。
 
-数采人员摇操结束后免冷启动一键复位。设计约束（不影响摇操）：
-  · 空闲时不发任何指令、不占任何控制器——只是一个挂着的 SDK 客户端；
-  · 触发时才 acquire+start 臂/torso 控制器；
-  · 复位完成后立即 stop+release 归还权限（摇操方可直接接管）；
-  · 摇操栈仍占控制器时 acquire 会失败→报错不动作（不抢）。
+数采人员摇操结束后免冷启动一键复位。按键触发序列：
+  预① 同步张开双爪（默认 40% 行程=48.2mm，--open-pct 调）
+  预② 双臂各向装配中点收拢（默认 20cm，--center-dist 调；爪距收 2×）
+  复位 双臂 14 关节同步流 + torso SDK 直控 → pick_pre（~3.5s）
 
-每次复位（~3.5s）：
-  ① 双臂 14 关节同步流 → 存档双臂值（复用 pose_lib.restore_arms_stream）
-  ② torso SDK 直控 → 存档躯干高度（s1_warm 同款 blocking 限速 0.2 m/s）
+设计约束（不影响摇操）：空闲零指令零占用；触发时才 acquire+start 控制器；
+完成后 stop+release 归还权限；摇操栈占控制器时 acquire 失败=报错不动作。
 
-键位：回车/空格/r = 复位   q = 退出   Ctrl-C = 退出
+键位：回车/空格/r = 触发   q = 退出   Ctrl-C = 退出
 用法（flash_pyrt311 环境）：
-  python restore_resident.py                     # 常驻，默认 pick_pre
-  python restore_resident.py --pose pick_pre --once   # 单次复位后退出
-  python restore_resident.py --speed 0.3         # 臂复位提速
+  python restore_resident.py                     # 常驻
+  python restore_resident.py --once              # 触发一次后退出（测试）
+  python restore_resident.py --no-pre            # 手上无件：跳过张爪+收拢
 """
 from __future__ import annotations
 
@@ -27,9 +25,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from pose_lib import load_lib, restore_arms_stream   # noqa: E402
+from grip_close import send_width                    # noqa: E402
 
 TORSO_JOINT = "torso_lift_joint1"
 ARMS = ("right_arm", "left_arm")
+GRIP_CTRLS = ("right_gripper_ctrl", "left_gripper_ctrl")
+GRIPS = ("right_gripper", "left_gripper")
 
 
 def read_key(timeout=0.4):
@@ -73,24 +74,61 @@ def restore_torso(robot, torso_val):
 
 def release_all(robot):
     """复位后归还控制器权限（摇操方可直接接管）。"""
-    for g in ARMS + ("torso",):
+    for g in ARMS + ("torso",) + GRIPS:
         try:
             print(f"[ctrl] stop {g} → {robot.stop_controller(g)}", flush=True)
         except Exception:
             pass
-    for c in tuple(f"{g}_pvt_ctrl" for g in ARMS) + ("torso_pvt_ctrl",):
+    for c in tuple(f"{g}_pvt_ctrl" for g in ARMS) + \
+            ("torso_pvt_ctrl",) + GRIP_CTRLS:
         try:
             print(f"[ctrl] release {c} → {robot.release_controller(c)}", flush=True)
         except Exception:
             pass
 
 
-def do_restore(robot, pose, speed):
+def open_grippers(robot, width, effort=10.0, seconds=2.0):
+    """同步张开双爪到 width（爪组 acquire+start，20Hz 重发，回读打印）。"""
+    for ctrl in GRIP_CTRLS:
+        robot.acquire_controller(ctrl)
+        st = robot.start_controller(ctrl.replace("_ctrl", ""))
+        print(f"[grip] {ctrl} start → {st}", flush=True)
+    nxt = time.perf_counter()
+    t0 = nxt
+    while time.perf_counter() - t0 < seconds:
+        send_width(robot, width, 0.05, effort)
+        nxt += 0.05
+        slp = nxt - time.perf_counter()
+        if slp > 0:
+            time.sleep(slp)
+        else:
+            nxt = time.perf_counter()
+    time.sleep(0.3)
+    for n in GRIPS:
+        w = float(robot.get_gripper_state(n).width)
+        print(f"[grip] {n} 回读 {w*1000:.1f} mm（目标 {width*1000:.1f}）", flush=True)
+
+
+def do_restore(robot, motion, pose, args):
     t0 = time.monotonic()
-    print("⚠ 复位将把双臂+躯干移到存档姿态——确认摇操已结束、手上无件", flush=True)
-    rc = restore_arms_stream(pose, list(ARMS), speed=speed, yes=True, robot=robot)
+    if not args.no_pre:
+        print("─ 预复位①：同步张开双爪", flush=True)
+        open_grippers(robot, args.open_width)
+        print("─ 预复位②：双臂向中心收拢（脱件）", flush=True)
+        import retract_arms_sync
+        rc = retract_arms_sync.run(robot, motion, move_dir="center",
+                                   distance=args.center_dist, tcp_speed=0.02,
+                                   yes=True, robot=robot, settle=False)
+        if rc != 0:
+            print(f"✗ 向心收拢失败 rc={rc}（不执行复位，保持现状）", file=sys.stderr)
+            release_all(robot)
+            return rc
+    print("─ 复位：双臂+躯干 → 存档姿态", flush=True)
+    rc = restore_arms_stream(pose, list(ARMS), speed=args.speed, yes=True,
+                             robot=robot)
     if rc != 0:
         print(f"✗ 双臂复位失败 rc={rc}", file=sys.stderr)
+        release_all(robot)
         return rc
     ok = restore_torso(robot, pose["torso"][0])
     release_all(robot)
@@ -103,11 +141,18 @@ def do_restore(robot, pose, speed):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="复位常驻 worker（按键触发 pick_pre 复位）")
+    ap = argparse.ArgumentParser(description="复位常驻 worker（张爪→向心脱件→复位）")
     ap.add_argument("--pose", default="pick_pre", help="复位目标档位（默认 pick_pre）")
     ap.add_argument("--speed", type=float, default=0.5, help="双臂流关节速度 rad/s（默认 0.5）")
+    ap.add_argument("--open-pct", type=float, default=40.0,
+                    help="预复位①张爪行程百分比 0-100（默认 40=48.2mm，用户定案）")
+    ap.add_argument("--center-dist", type=float, default=0.20,
+                    help="预复位②每臂向中心收拢距离 m（默认 0.20，爪距收 2×）")
+    ap.add_argument("--no-pre", action="store_true",
+                    help="跳过张爪+向心收拢（手上无件时）")
     ap.add_argument("--once", action="store_true", help="复位一次后退出（测试用）")
     args = ap.parse_args()
+    args.open_width = 0.007 + max(0.0, min(100.0, args.open_pct)) / 100.0 * 0.103
 
     lib = load_lib()
     if args.pose not in lib["poses"]:
@@ -119,17 +164,22 @@ def main():
               file=sys.stderr)
         return 6
 
-    from galbot_sdk.s1 import GalbotRobot
+    from galbot_sdk.s1 import GalbotMotion, GalbotRobot
     robot = GalbotRobot()
     if not robot.init(set()):
         print("✗ robot init 失败", file=sys.stderr)
         return 2
-    print(f"[worker] 会话就绪（常驻）：按 回车/空格/r 复位 {args.pose}，q 退出",
-          flush=True)
+    motion = GalbotMotion()               # 预复位②向心收拢的 IK/FK 用
+    if not motion.init():
+        print("✗ motion init 失败（service_motion_plan 没跑？）", file=sys.stderr)
+        return 2
+    print(f"[worker] 会话就绪（常驻）：按 回车/空格/r 复位 {args.pose}"
+          f"（张爪 {args.open_width*1000:.1f}mm → 向心 {args.center_dist*1000:.0f}mm"
+          f" → 复位），q 退出", flush=True)
     rc = 0
     try:
         if args.once:
-            rc = do_restore(robot, pose, args.speed)
+            rc = do_restore(robot, motion, pose, args)
         else:
             while True:
                 k = read_key()
@@ -138,7 +188,7 @@ def main():
                 if k in ("q", "Q", "\x03"):
                     break
                 if k in ("\n", "\r", " ", "r", "R"):
-                    rc = do_restore(robot, pose, args.speed)
+                    rc = do_restore(robot, motion, pose, args)
     except KeyboardInterrupt:
         print("\n[worker] 退出", file=sys.stderr)
     finally:
