@@ -1,7 +1,7 @@
 """复位常驻 worker（2026-12-04）：SDK 会话常驻，按键触发脱件+复位。
 
 数采人员摇操结束后免冷启动一键复位。按键触发序列：
-  预① 同步张开双爪（默认 40% 行程=48.2mm，--open-pct 调）
+  预① 同步张开双爪（默认 80% 行程=89.4mm，--open-pct 调）
   预② 双臂各向装配中点收拢（默认 20cm，--center-dist 调；爪距收 2×）
   复位 双臂 14 关节同步流 + torso SDK 直控 → pick_pre（~3.5s）
 
@@ -118,8 +118,8 @@ def do_restore(robot, motion, pose, args):
         import retract_arms_sync
         rc = retract_arms_sync.run(robot, motion, move_dir="center",
                                    center_target=args.center_target,
-                                   tcp_speed=0.02,
-                                   yes=True, robot=robot, settle=False)
+                                   tcp_speed=0.02, yes=True,
+                                   settle=False)
         if rc != 0:
             print(f"✗ 向心收拢失败 rc={rc}（不执行复位，保持现状）", file=sys.stderr)
             release_all(robot)
@@ -145,8 +145,8 @@ def main():
     ap = argparse.ArgumentParser(description="复位常驻 worker（张爪→向心脱件→复位）")
     ap.add_argument("--pose", default="pick_pre", help="复位目标档位（默认 pick_pre）")
     ap.add_argument("--speed", type=float, default=0.5, help="双臂流关节速度 rad/s（默认 0.5）")
-    ap.add_argument("--open-pct", type=float, default=40.0,
-                    help="预复位①张爪行程百分比 0-100（默认 40=48.2mm，用户定案）")
+    ap.add_argument("--open-pct", type=float, default=80.0,
+                    help="预复位①张爪行程百分比 0-100（默认 80=89.4mm，用户定案）")
     ap.add_argument("--center-target", type=float, default=0.10,
                     help="预复位②收拢目标半距：每爪距装配中点 X m（默认 0.10="
                          "终态爪距 20cm）；已在目标内则不动（防碰撞）")
