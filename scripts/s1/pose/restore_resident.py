@@ -115,6 +115,11 @@ def do_restore(robot, motion, pose, args):
     t0 = time.monotonic()
     th = None
     if not args.no_pre:
+        if motion is None:
+            print("✗ motion 服务不可用，无法向心收拢脱件；手上无件可加 "
+                  "--no-pre 跳过前置（带件时勿跳！），或退出本工具切回"
+                  "WORKING 模式等 service_motion_plan 起来", file=sys.stderr)
+            return 4
         # 预①张爪与预②向心收拢并行（爪线程独立组接口，臂收拢走主线程）
         print("─ 预复位：张爪 ∥ 向心收拢（并行）", flush=True)
         th = threading.Thread(target=open_grippers,
@@ -180,17 +185,22 @@ def main():
 
     from galbot_sdk.s1 import GalbotMotion, GalbotRobot
     robot = GalbotRobot()
-    if not robot.init(set()):
-        print("✗ robot init 失败", file=sys.stderr)
-        return 2
-    motion = GalbotMotion()               # 预复位②向心收拢的 IK/FK 用
-    if not motion.init():
-        print("✗ motion init 失败（service_motion_plan 没跑？）", file=sys.stderr)
-        return 2
-    print("[worker] 会话就绪（常驻）", flush=True)
-    print_prompt(args)
+    motion = None
     rc = 0
+    # init 从头包进 try/finally：robot 已 init 后任何失败路径都必须优雅三连
+    # （否则进程退出段 Segmentation fault，10-28 教训）
     try:
+        if not robot.init(set()):
+            print("✗ robot init 失败", file=sys.stderr)
+            return 2
+        motion = GalbotMotion()               # 预复位②向心收拢的 IK/FK 用
+        if not motion.init():
+            print("⚠ motion 服务不可用（数采模式会停 service_motion_plan）"
+                  "——预复位②向心收拢禁用；双臂+torso 复位不受影响"
+                  "（手上无件时加 --no-pre 可用）", file=sys.stderr, flush=True)
+            motion = None
+        print("[worker] 会话就绪（常驻）", flush=True)
+        print_prompt(args)
         if args.once:
             rc = do_restore(robot, motion, pose, args)
         else:
