@@ -250,7 +250,8 @@ def stream_table(robot, table, dt, grip=None):
 
 def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
         move_dir=None, own_frame=False, to_pose=None, grip=None,
-        center_target=None, yes=False, dry_run=False, settle=True):
+        center_target=None, normal_axis="x",
+        yes=False, dry_run=False, settle=True):
     """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
     to_pose=poses.yaml 档位名：距离自动算——档位关节 FK 出目标 x 平面，回撤到
     两末端所在 x 与目标平面重合（pose_prep 后的标准收尾，12-02 用户定案）。
@@ -266,7 +267,39 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
         t0 = time.monotonic()
         move_vec = None
         center = move_dir == "center"
-        if move_dir and not center:
+        normal = move_dir == "normal"
+        if normal:
+            # 法线模式：双爪贴合斜面时，两臂法兰前向轴（x 轴）均值 ≈ 斜面
+            # 法线——沿 ±n̂ 刚体平移（--distance 正=沿 n̂，负=反向）。z 随
+            # 目标 3D 走（不锁水平面），面内漂移由逐点 IK 目标+FK 守卫约束。
+            if own_frame:
+                print("✗ --dir normal 与 --own-frame 不兼容（法线本身是 3D）",
+                      file=sys.stderr)
+                return 3
+            axis_idx = {"x": 0, "y": 1, "z": 2}[normal_axis]
+            axes = {}
+            for c in CHAINS:
+                qn = cur[c][3:7] / np.linalg.norm(cur[c][3:7])
+                axes[c] = quat_to_mat(qn)[:, axis_idx]
+            v = axes["right_arm"] + axes["left_arm"]
+            ln = float(np.linalg.norm(v))
+            if ln < 1e-6:
+                print("✗ 两臂法线轴反向相消，无法取均值", file=sys.stderr)
+                return 3
+            n_hat = v / ln
+            dev = math.degrees(math.acos(max(-1.0, min(1.0, float(np.dot(
+                axes["right_arm"] / np.linalg.norm(axes["right_arm"]),
+                axes["left_arm"] / np.linalg.norm(axes["left_arm"])))))))
+            if dev > 15.0:
+                print(f"⚠ 两臂法线轴夹角 {dev:.1f}°>15°（爪没贴平斜面？），"
+                      "以均值继续", file=sys.stderr)
+            elev = math.degrees(math.asin(max(-1.0, min(1.0, float(n_hat[2])))))
+            azim = math.degrees(math.atan2(float(n_hat[1]), float(n_hat[0])))
+            print(f"[normal] 法线（{normal_axis} 轴均值）方位角 {azim:+.2f}° "
+                  f"仰角 {elev:+.2f}° → 斜面与水平面夹角 "
+                  f"{abs(90.0 - abs(elev)):.2f}°", flush=True)
+            move_vec = n_hat                       # 折叠符号见 dist 赋值处
+        if move_dir and not center and not normal:
             move_vec = {"back":    np.array([-1.0, 0.0, 0.0]),
                         "forward": np.array([1.0, 0.0, 0.0]),
                         "left":    np.array([0.0, 1.0, 0.0]),
@@ -295,6 +328,9 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
             else:
                 dirs = own
         dist = distance
+        if normal and dist is not None and dist < 0:
+            move_vec = -move_vec                   # 负距离=沿法线反向
+            dist = -dist
         if center:
             span_now = float(np.linalg.norm(
                 cur["left_arm"][0:3] - cur["right_arm"][0:3]))
@@ -362,14 +398,18 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
         print(f"\n规划完成（{time.monotonic()-t0:.1f}s，零运动）：")
         if center:
             mode = f"--dir center（向中心收拢，每侧 {dist*1000:.0f}mm，爪距收 2×）"
+        elif normal:
+            mode = f"--dir normal（沿斜面法线 {dist*1000:.0f}mm）"
         else:
             mode = (f"--dir {move_dir}" + ("（随件朝向）" if own_frame else "")
                     if move_vec is not None else
                     ("公共方向(爪距不变)" if not own_dir else "各自朝向"))
         if to_pose is not None:
             mode += f" → {to_pose} 平面"
-        print(f"  模式={mode}  "
-              f"运动矢量 [{dirs['right_arm'][0]:+.3f}, {dirs['right_arm'][1]:+.3f}]")
+        mv = dirs["right_arm"]
+        mv_txt = (f"[{mv[0]:+.3f}, {mv[1]:+.3f}, {mv[2]:+.3f}]" if normal
+                  else f"[{mv[0]:+.3f}, {mv[1]:+.3f}]")
+        print(f"  模式={mode}  运动矢量 {mv_txt}")
         print(f"  采样 {n} 点 @ {HZ:.0f}Hz  时长 {n*DT:.1f}s  "
               f"关节步峰值 {j_step_max*1000:.1f}mrad  z 误差峰值 {z_err_max*1000:.2f}mm"
               + (f"  爪挤压 width={grip[0]*1000:.1f}mm effort={grip[2]:.0f}" if grip else ""))
@@ -423,10 +463,15 @@ def main():
     ap.add_argument("--tcp-speed", type=float, default=TCP_SPEED, help=f"末端进给 m/s（默认 {TCP_SPEED}）")
     ap.add_argument("--own-dir", action="store_true",
                     help="各臂沿自身朝向退（默认=公共方向刚体平移，爪间距严格不变）")
-    ap.add_argument("--dir", choices=["back", "forward", "left", "right", "center"],
+    ap.add_argument("--dir", choices=["back", "forward", "left", "right", "center",
+                                      "normal"],
                     help="base 系运动方向（微调用；back=后退, right=−y, left=+y）。"
                          "指定后双臂沿该轴刚体平移，优先于 --own-dir；"
-                         "center=向心收拢（张爪脱件用，配 --center-target）")
+                         "center=向心收拢（张爪脱件用，配 --center-target）；"
+                         "normal=沿斜面法线刚体平移（法线=两爪前向轴均值，"
+                         "--distance 正=沿法线负=反向，z 随动不锁水平）")
+    ap.add_argument("--normal-axis", choices=["x", "y", "z"], default="x",
+                    help="normal 模式取哪条法兰轴当斜面法线（默认 x=前向轴）")
     ap.add_argument("--center-target", type=float, default=0.20,
                     help="center 模式目标半距：每爪距装配中点 X m（默认 0.20="
                          "终态爪距 40cm，用户定案）；已更近则不动（防碰撞）")
@@ -460,8 +505,8 @@ def main():
             print("✗ motion init 失败（service_motion_plan 没跑？）"); return 2
         return run(robot, motion, distance=args.distance, tcp_speed=args.tcp_speed,
                    own_dir=args.own_dir, move_dir=args.dir, own_frame=args.own_frame,
-                   center_target=args.center_target, to_pose=args.to, grip=grip,
-                   yes=args.yes, dry_run=args.dry_run)
+                   center_target=args.center_target, normal_axis=args.normal_axis,
+                   to_pose=args.to, grip=grip, yes=args.yes, dry_run=args.dry_run)
     finally:
         robot.request_shutdown()
         robot.wait_for_shutdown()
