@@ -2,7 +2,7 @@
 
 数采人员摇操结束后免冷启动一键复位。按键触发序列：
   预① 同步张开双爪（默认 80% 行程=89.4mm，--open-pct 调）
-  预② 双臂各向装配中点收拢到半距 25cm（--center-target 调；与预①并行）
+  预② 双臂各向装配中点收拢到半距 15cm（--center-target 调；与预①并行）
   复位 双臂 14 关节同步流 + torso SDK 直控 → pick_pre
 
 设计约束（不影响摇操）：空闲零指令零占用；触发时才 acquire+start 控制器；
@@ -152,9 +152,9 @@ def main():
     ap.add_argument("--speed", type=float, default=0.5, help="双臂流关节速度 rad/s（默认 0.5）")
     ap.add_argument("--open-pct", type=float, default=80.0,
                     help="预复位①张爪行程百分比 0-100（默认 80=89.4mm，用户定案）")
-    ap.add_argument("--center-target", type=float, default=0.25,
-                    help="预复位②收拢目标半距：每爪距装配中点 X m（默认 0.25="
-                         "终态爪距 50cm，用户定案）；已在目标内则不动（防碰撞）")
+    ap.add_argument("--center-target", type=float, default=0.15,
+                    help="预复位②收拢目标半距：每爪距装配中点 X m（默认 0.15="
+                         "终态爪距 30cm，用户定案）；已在目标内则不动（防碰撞）")
     ap.add_argument("--no-pre", action="store_true",
                     help="跳过张爪+向心收拢（手上无件时）")
     ap.add_argument("--once", action="store_true", help="复位一次后退出（测试用）")
