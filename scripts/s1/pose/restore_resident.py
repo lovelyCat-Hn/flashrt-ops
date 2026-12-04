@@ -54,7 +54,7 @@ def read_key(timeout=0.4):
 
 
 def restore_torso(robot, torso_val):
-    """torso SDK 直控（s1_warm 同款 blocking 限速 0.2 m/s）。
+    """torso SDK 直控（blocking 限速 0.3 m/s）。
     控制器无需 acquire（真机实证 acquire torso_pvt_ctrl=INVALID_INPUT，
     start torso 直接 SUCCESS）。"""
     st_s = robot.start_controller("torso")
@@ -63,7 +63,7 @@ def restore_torso(robot, torso_val):
         return False
     st = robot.set_joint_positions(
         [float(torso_val)], joint_names=[TORSO_JOINT],
-        is_blocking=True, speed_rad_s=0.2, timeout_s=45.0)
+        is_blocking=True, speed_rad_s=0.3, timeout_s=45.0)
     print(f"[torso] → {st}", flush=True)
     ok = str(st).startswith("ControlStatus.SUCCESS")
     if ok:
@@ -123,7 +123,7 @@ def do_restore(robot, motion, pose, args):
         import retract_arms_sync
         rc = retract_arms_sync.run(robot, motion, move_dir="center",
                                    center_target=args.center_target,
-                                   tcp_speed=0.05, yes=True,
+                                   tcp_speed=0.08, yes=True,
                                    settle=False)
         th.join(timeout=6.0)
         if rc != 0:
@@ -156,12 +156,12 @@ def print_prompt(args):
 def main():
     ap = argparse.ArgumentParser(description="复位常驻 worker（张爪→向心脱件→复位）")
     ap.add_argument("--pose", default="pick_pre", help="复位目标档位（默认 pick_pre）")
-    ap.add_argument("--speed", type=float, default=0.5, help="双臂流关节速度 rad/s（默认 0.5）")
+    ap.add_argument("--speed", type=float, default=0.8, help="双臂流关节速度 rad/s（默认 0.8）")
     ap.add_argument("--open-pct", type=float, default=80.0,
                     help="预复位①张爪行程百分比 0-100（默认 80=89.4mm，用户定案）")
-    ap.add_argument("--center-target", type=float, default=0.15,
-                    help="预复位②收拢目标半距：每爪距装配中点 X m（默认 0.15="
-                         "终态爪距 30cm，用户定案）；已在目标内则不动（防碰撞）")
+    ap.add_argument("--center-target", type=float, default=0.20,
+                    help="预复位②收拢目标半距：每爪距装配中点 X m（默认 0.20="
+                         "终态爪距 40cm，用户定案）；已在目标内则不动（防碰撞）")
     ap.add_argument("--no-pre", action="store_true",
                     help="跳过张爪+向心收拢（手上无件时）")
     ap.add_argument("--once", action="store_true", help="复位一次后退出（测试用）")
