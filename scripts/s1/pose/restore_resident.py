@@ -117,7 +117,8 @@ def do_restore(robot, motion, pose, args):
         print("─ 预复位②：双臂向中心收拢（脱件）", flush=True)
         import retract_arms_sync
         rc = retract_arms_sync.run(robot, motion, move_dir="center",
-                                   distance=args.center_dist, tcp_speed=0.02,
+                                   center_target=args.center_target,
+                                   tcp_speed=0.02,
                                    yes=True, robot=robot, settle=False)
         if rc != 0:
             print(f"✗ 向心收拢失败 rc={rc}（不执行复位，保持现状）", file=sys.stderr)
@@ -146,8 +147,9 @@ def main():
     ap.add_argument("--speed", type=float, default=0.5, help="双臂流关节速度 rad/s（默认 0.5）")
     ap.add_argument("--open-pct", type=float, default=40.0,
                     help="预复位①张爪行程百分比 0-100（默认 40=48.2mm，用户定案）")
-    ap.add_argument("--center-dist", type=float, default=0.20,
-                    help="预复位②每臂向中心收拢距离 m（默认 0.20，爪距收 2×）")
+    ap.add_argument("--center-target", type=float, default=0.10,
+                    help="预复位②收拢目标半距：每爪距装配中点 X m（默认 0.10="
+                         "终态爪距 20cm）；已在目标内则不动（防碰撞）")
     ap.add_argument("--no-pre", action="store_true",
                     help="跳过张爪+向心收拢（手上无件时）")
     ap.add_argument("--once", action="store_true", help="复位一次后退出（测试用）")
@@ -174,8 +176,8 @@ def main():
         print("✗ motion init 失败（service_motion_plan 没跑？）", file=sys.stderr)
         return 2
     print(f"[worker] 会话就绪（常驻）：按 回车/空格/r 复位 {args.pose}"
-          f"（张爪 {args.open_width*1000:.1f}mm → 向心 {args.center_dist*1000:.0f}mm"
-          f" → 复位），q 退出", flush=True)
+          f"（张爪 {args.open_width*1000:.1f}mm → 向心收到半距 "
+          f"{args.center_target*1000:.0f}mm → 复位），q 退出", flush=True)
     rc = 0
     try:
         if args.once:

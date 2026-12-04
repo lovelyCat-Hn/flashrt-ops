@@ -250,7 +250,7 @@ def stream_table(robot, table, dt, grip=None):
 
 def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
         move_dir=None, own_frame=False, to_pose=None, grip=None,
-        yes=False, dry_run=False, settle=True):
+        center_target=None, yes=False, dry_run=False, settle=True):
     """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
     to_pose=poses.yaml 档位名：距离自动算——档位关节 FK 出目标 x 平面，回撤到
     两末端所在 x 与目标平面重合（pose_prep 后的标准收尾，12-02 用户定案）。
@@ -298,10 +298,22 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
         if center:
             span_now = float(np.linalg.norm(
                 cur["left_arm"][0:3] - cur["right_arm"][0:3]))
-            if span_now < 2.0 * dist + 0.05:
-                print(f"✗ 当前爪距 {span_now*1000:.0f}mm 不足以向心收拢 "
-                      f"2×{dist*1000:.0f}mm（两侧各留 ≥25mm）", file=sys.stderr)
-                return 3
+            if center_target is not None:
+                # 目标半距语义（安全）：收拢到每爪距中点 center_target 为止，
+                # 已在目标内（爪距更近）则不动——固定行程在近距构型会碰撞
+                dist = max(0.0, span_now / 2.0 - float(center_target))
+                print(f"[center] 当前爪距 {span_now*1000:.0f}mm → 目标半距 "
+                      f"{center_target*1000:.0f}mm（终态爪距 "
+                      f"{2*center_target*1000:.0f}mm）→ 每侧收拢 {dist*1000:.1f}mm",
+                      flush=True)
+                if dist <= 0.005:
+                    print("已在目标内（每侧差 ≤5mm），无需收拢。")
+                    return 0
+            else:
+                if span_now < 2.0 * dist + 0.05:
+                    print(f"✗ 当前爪距 {span_now*1000:.0f}mm 不足以向心收拢 "
+                          f"2×{dist*1000:.0f}mm（两侧各留 ≥25mm）", file=sys.stderr)
+                    return 3
 
         sx = None
         if to_pose is not None:
@@ -414,7 +426,10 @@ def main():
     ap.add_argument("--dir", choices=["back", "forward", "left", "right", "center"],
                     help="base 系运动方向（微调用；back=后退, right=−y, left=+y）。"
                          "指定后双臂沿该轴刚体平移，优先于 --own-dir；"
-                         "center=两臂各沿 EE→中点收拢 dist（张爪脱件用，爪距收 2×dist）")
+                         "center=向心收拢（张爪脱件用，配 --center-target）")
+    ap.add_argument("--center-target", type=float, default=0.10,
+                    help="center 模式目标半距：每爪距装配中点 X m（默认 0.10="
+                         "终态爪距 20cm）；已更近则不动（防碰撞）")
     ap.add_argument("--own-frame", action="store_true",
                     help="--dir 方向按组件当前朝向解释（随 sync_turn 转身旋转；"
                          "默认=base 系固定方向不随转）")
@@ -445,7 +460,8 @@ def main():
             print("✗ motion init 失败（service_motion_plan 没跑？）"); return 2
         return run(robot, motion, distance=args.distance, tcp_speed=args.tcp_speed,
                    own_dir=args.own_dir, move_dir=args.dir, own_frame=args.own_frame,
-                   to_pose=args.to, grip=grip, yes=args.yes, dry_run=args.dry_run)
+                   center_target=args.center_target, to_pose=args.to, grip=grip,
+                   yes=args.yes, dry_run=args.dry_run)
     finally:
         robot.request_shutdown()
         robot.wait_for_shutdown()
