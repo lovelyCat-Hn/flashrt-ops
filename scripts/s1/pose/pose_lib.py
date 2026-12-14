@@ -9,14 +9,14 @@
       torso:     [高度 m]              # 升降柱，单位米
       grippers:  [左宽 m, 右宽 m]
 
-restore/extract 时自动转换为 yuqiz restore_pose.sh 需要的五段 JSON，
+restore/extract 兼容输出 yuqiz 五段 JSON（extract 供外部工具）；restore 的 head/torso/grippers 走 SDK 就地恢复（12-14 收编 yuqiz restore_pose.sh——bot-echo 等无 yuqiz 的机器也能跑），--sh 强制旧路径
 安全链（URDF 限位闸/慢速/到位校验）原封不动。
 
 子命令:
   save <名字>                     读当前位姿，写入/覆盖该 section
   show [名字]                     显示一个或全部 section
   extract <名字> [--out FILE]     导出 section 为独立五段 json（默认 /tmp）
-  restore <名字> [--group G]      提取后调用 yuqiz restore_pose.sh 执行恢复
+  restore <名字> [--group G]      双臂=关节流同步；head/torso/grippers=SDK 就地恢复
                                   （--group 透传：torso/right_arm/left_arm/head；
                                   --dry-run 只认首位，本工具已处理顺序）
 
@@ -174,6 +174,83 @@ def restore_arms_stream(pose, group_plan, speed=0.5, dry_run=False, yes=False,
             robot.destroy()
 
 
+HEAD_JOINTS = ("head_joint1", "head_joint2")
+GRIP_ORDER = ("left_gripper", "right_gripper")
+
+
+def restore_group_sdk(robot, group, values):
+    """head/torso/grippers 的 SDK 就地恢复（12-14 收编 yuqiz restore_pose.sh：
+    bot-echo 等无 yuqiz 机器不再依赖外部脚本）。语义对齐原 sh：body 组
+    blocking 限速 0.2rad/s 超时 45s；爪 set_gripper_command 0.03m/s/5N·m。
+    控制器两级尝试（*_pvt_ctrl 全名→组名）；到位后回读校验。返回 rc。"""
+    import time as _t
+    if group == "head":
+        names, vals = list(HEAD_JOINTS), [float(v) for v in values]
+        if len(vals) != 2:
+            print(f"✗ head 需要 2 个关节值，收到 {len(vals)}", file=sys.stderr)
+            return 3
+        label = "head"
+    elif group == "torso":
+        names, vals = ["torso_lift_joint1"], [float(values[0])]
+        label = "torso"
+    elif group == "grippers":
+        names, vals = list(GRIP_ORDER), [float(v) for v in values]
+        if len(vals) != 2:
+            print(f"✗ grippers 需要 左、右 两个宽度，收到 {len(vals)}",
+                  file=sys.stderr)
+            return 3
+        label = "grippers"
+    else:
+        print(f"✗ SDK 路径不支持组 {group}", file=sys.stderr)
+        return 3
+
+    if group != "grippers":
+        done = False
+        for acq in (f"{label}_pvt_ctrl", None):
+            try:
+                if acq:
+                    print(f"[{label}] acquire {acq} → "
+                          f"{robot.acquire_controller(acq)}")
+                st_s = robot.start_controller(label)
+                print(f"[{label}] start → {st_s}")
+                if not str(st_s).startswith("ControlStatus.SUCCESS"):
+                    continue
+                st = robot.set_joint_positions(vals, joint_names=names,
+                                               is_blocking=True,
+                                               speed_rad_s=0.2, timeout_s=45.0)
+                print(f"[{label}] SDK 复位 → {st}")
+                if str(st).startswith("ControlStatus.SUCCESS"):
+                    cur = robot.get_joint_positions(joint_names=names)
+                    err = max(abs(float(a) - float(b))
+                              for a, b in zip(cur, vals))
+                    print(f"  {label} 到位误差峰值 {err*1000:.1f} mm"
+                          if label == "torso" else
+                          f"  {label} 到位误差峰值 {err*1000:.1f} mrad")
+                    done = err <= (0.005 if label == "torso" else 0.03)
+                break
+            except Exception as exc:
+                print(f"[{label}] SDK 路径异常（{acq}）：{exc}", file=sys.stderr)
+        return 0 if done else 5
+    # 爪：逐爪 set_gripper_command（blocking）
+    for name, w in zip(names, vals):
+        try:
+            st = robot.set_gripper_command(name, w, 0.03, 5.0, True)
+            print(f"[{name}] SDK 复位宽度 {w*1000:.1f}mm → {st}")
+            if not str(st).startswith("ControlStatus.SUCCESS"):
+                return 6
+        except Exception as exc:
+            print(f"[{name}] SDK 爪路径异常：{exc}", file=sys.stderr)
+            return 6
+    _t.sleep(0.4)
+    for name, w in zip(names, vals):
+        try:
+            cur = float(robot.get_gripper_state(name).width)
+            print(f"  {name} 回读 {cur*1000:.1f}mm（目标 {w*1000:.1f}）")
+        except Exception:
+            pass
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="S1 姿态库（单一 YAML 管理）")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -196,7 +273,7 @@ def main():
     p.add_argument("--speed", type=float, default=0.5,
                    help="双臂流式复位的关节速度 rad/s（默认 0.5）")
     p.add_argument("--yes", action="store_true", help="跳过回车确认")
-    p.add_argument("--sh", action="store_true", help="强制走旧 restore_pose.sh 逐组路径")
+    p.add_argument("--sh", action="store_true", help="强制走旧 yuqiz restore_pose.sh（缺省=SDK 就地恢复，无需 yuqiz）")
 
     p = sub.add_parser("mirror",
                        help="单臂镜像：一臂关节值取负对齐另一臂（pose.json 对称关系，固定臂不动）")
@@ -293,18 +370,22 @@ def main():
         if args.cmd == "extract":
             print(out)
             return 0
-        if not RESTORE_SH.is_file():
-            print(f"找不到 {RESTORE_SH}", file=sys.stderr)
-            return 5
 
         # 恢复组决策：--group 显式指定 > 姿态自带的 use 标注 > 全量
-        # 注意 restore_pose.sh 的 --group 一次只收一组，多组按 use 顺序逐组调用
+        # 多组按 use 顺序逐组恢复；sh 全量语义=不带 --group，SDK 路径
+        # 必须展开成具体组（否则双臂会漏掉）
         if args.group:
             group_plan = [args.group]
         elif pose.get("use"):
             group_plan = list(pose["use"])
+        elif args.sh:
+            group_plan = [None]   # 旧 sh 路径保留「不带 --group=全量」语义
         else:
-            group_plan = [None]   # 不带 --group = 全量恢复（含爪）
+            group_plan = [g for g in ("right_arm", "left_arm", "head", "torso",
+                                      "grippers") if g in pose]
+            if not group_plan:
+                print(f"✗ {args.name} 里没有任何可恢复组", file=sys.stderr)
+                return 6
 
         # 双臂组抽出来走 14 关节同步流（12-04 修：use 含 torso 时旧逻辑整包
         # 掉进 sh 逐组路径=双臂一前一后单独恢复），其余组仍按顺序走 sh
@@ -316,7 +397,7 @@ def main():
         # 单 SDK 会话贯穿（12-04）：臂流+torso 直控共用一会话（destroy 后
         # 同进程不可重 init）
         need_sdk = not args.sh and not args.dry_run and \
-            (bool(arm_groups) or "torso" in other_groups)
+            (bool(arm_groups) or bool(other_groups))
         robot = None
         try:
             if need_sdk:
@@ -369,16 +450,38 @@ def main():
                           file=sys.stderr)
             for g in other_groups:
                 if g == "torso" and torso_sdk_done:
-                    print("── torso 已由 SDK 快速路径复位，跳过 sh")
+                    print("── torso 已由 SDK 快速路径复位，跳过")
                     continue
-                cmd = [str(RESTORE_SH)]
                 if args.dry_run:
-                    cmd += ["--dry-run"]        # restore_pose.sh 只认首位
-                if g:
-                    cmd += ["--group", g]
-                cmd += [str(out)]
-                print("+", " ".join(cmd), flush=True)
-                rc = subprocess.call(cmd)
+                    vals = pose.get(g) if g else None
+                    print(f"（dry-run）{g or '全量'} 目标 {vals}")
+                    continue
+                rc = None
+                if not args.sh and g:
+                    rc = restore_group_sdk(robot, g, pose[g])
+                    if rc != 0:
+                        print(f"[{g}] SDK 路径失败 rc={rc}，回退 restore_pose.sh",
+                              file=sys.stderr)
+                if rc is None or rc != 0:
+                    if not RESTORE_SH.is_file():
+                        if args.sh:
+                            print(f"找不到 {RESTORE_SH}（--sh 需 yuqiz）",
+                                  file=sys.stderr)
+                        elif g is None:
+                            print("✗ 全量恢复需 yuqiz restore_pose.sh 或改用"
+                                  " --group 指定组（SDK 路径）", file=sys.stderr)
+                        else:
+                            print(f"✗ {g} SDK 与 restore_pose.sh 双双不可用",
+                                  file=sys.stderr)
+                        return 5
+                    cmd = [str(RESTORE_SH)]
+                    if args.dry_run:
+                        cmd += ["--dry-run"]    # restore_pose.sh 只认首位
+                    if g:
+                        cmd += ["--group", g]
+                    cmd += [str(out)]
+                    print("+", " ".join(cmd), flush=True)
+                    rc = subprocess.call(cmd)
                 if rc != 0:
                     print(f"✗ {g or '全量'} 恢复失败（rc={rc}），后续组中止",
                           file=sys.stderr)
