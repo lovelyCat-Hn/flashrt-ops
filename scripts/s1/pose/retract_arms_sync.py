@@ -16,6 +16,7 @@
 
 用法（flash_pyrt311 环境）：
   python retract_arms_sync.py --dry-run                # 只规划打印，不运动
+  ... retract_arms_sync.py --dir normal --probe-range  # 零运动探程：正/反朝向允许范围
   ... retract_arms_sync.py --distance 0.05             # 首次探步 5cm
   ... retract_arms_sync.py --to retract_front --tcp-speed 0.03
       # 距离自动算：读 poses.yaml 档位 FK 出目标 x 平面，退到当前末端
@@ -40,9 +41,9 @@ try:
 except ImportError:
     raise SystemExit("缺 galbot_sdk：PYTHONPATH=/data/galbot/lib 再跑")
 
-try:                                   # 同目录公共层（解跳变二分）
+try:                                   # 同目录公共层（解跳变二分/定自由度 IK）
     sys.path.insert(0, __file__.rsplit("/", 1)[0])
-    from align_level import BISECT_DEPTH, ik_chain
+    from align_level import BISECT_DEPTH, ik_chain, ik_locked
 except ImportError as e:
     raise SystemExit(f"缺同目录 align_level：{e}")
 
@@ -54,6 +55,32 @@ DT = 1.0 / HZ
 TCP_SPEED = 0.05        # 末端进给 m/s
 JOINT_STEP_CAP = 0.05   # 相邻采样点单关节最大差 rad（防 IK 解翻转/超速）
 Z_TOL = 0.0015          # 采样点 FK z 与目标线偏差容限 m
+SPAN_TOL = 0.003        # 双爪距漂移守卫 m（刚体平移必须恒距，12-04 实证缺失）
+POS_TOL = 0.004         # 采样点 FK 位置 vs 目标 3D 偏差容限 m
+LIM_MARGIN = 0.05       # 关节距限位安全裕度 rad（饱和=爪距漂移第一根源）
+LIM_TOML_DIR = "/data/galbot/config/teleop/SingoriX/real/galbot_s1-v2.0"
+_LIMITS_CACHE = None
+
+
+def load_limits():
+    """双臂关节限位（teleop toml 权威值）：{chain: [(plb,pub)×7]}；读不到=None。"""
+    global _LIMITS_CACHE
+    if _LIMITS_CACHE is not None:
+        return _LIMITS_CACHE
+    import re
+    out = {}
+    for side in ("left", "right"):
+        path = Path(LIM_TOML_DIR) / f"{side}_arm_pvt_ctrl.toml"
+        try:
+            txt = path.read_text(encoding="utf-8")
+            plb = [float(x) for x in re.findall(r"limit_plb\s*=\s*(-?\d+\.?\d*)", txt)]
+            pub = [float(x) for x in re.findall(r"limit_pub\s*=\s*(-?\d+\.?\d*)", txt)]
+            if len(plb) >= 7 and len(pub) >= 7:
+                out[f"{side}_arm"] = list(zip(plb[:7], pub[:7]))
+        except Exception:
+            pass
+    _LIMITS_CACHE = out or None
+    return _LIMITS_CACHE
 
 
 def quat_to_mat(q):
@@ -104,7 +131,8 @@ def ik_with_retry(motion, chain, tgt, seed):
     return None, last
 
 
-def plan(motion, cur, dist, tcp_speed, common_dir, move_vec=None, center=False):
+def plan(motion, cur, dist, tcp_speed, common_dir, move_vec=None, center=False,
+         span0=None, q0=None, lock_j6=False):
     """两臂直线采样 + 逐点 IK（带种子/重试/连续性/z 检查）→ 14 关节采样表。
 
     common_dir=True：双臂沿同一矢量运动 = 刚体平移，爪间距数学上严格
@@ -112,6 +140,9 @@ def plan(motion, cur, dist, tcp_speed, common_dir, move_vec=None, center=False):
     直接指定 base 系运动方向（--dir right/left/forward/back 微调用）。
     center=True：--dir center 向心收拢——两臂各沿「EE→中点」水平方向
     前进 dist（张爪脱件后用，爪间距收缩 2×dist）。
+    lock_j6+q0：定自由度模式——双臂 j6 钉死在 q0 当前值（冗余自由度静止
+    已贴限位时防零空间漂移推过墙，12-04 用户提出），逐点走 align_level
+    ik_locked 牛顿求解；⚠ 无碰撞检查，限贴面走廊内小步长平移。
     """
     n = max(2, math.ceil(dist / tcp_speed * HZ))
     dt = dist / tcp_speed / n
@@ -135,12 +166,18 @@ def plan(motion, cur, dist, tcp_speed, common_dir, move_vec=None, center=False):
         else:
             dirs = own
     q_prev, tgt_prev = {}, {}
+    lock_vals = {}
+    if lock_j6 and q0 is not None:
+        for c in CHAINS:
+            q_prev[c] = np.array(q0[c], dtype=float)
+            lock_vals[c] = float(q0[c][5])
     table = []
     z_err_max = 0.0
     j_step_max = 0.0
     for i in range(1, n + 1):
         s = dist * i / n
         row_sols = {}
+        fk_last = {}
         for c in CHAINS:
             tgt = cur[c].copy()
             if center:
@@ -154,6 +191,11 @@ def plan(motion, cur, dist, tcp_speed, common_dir, move_vec=None, center=False):
                 if q is None:
                     raise RuntimeError(f"{c}@s={s:.3f} {err}")
                 sols = [q]
+            elif lock_j6 and q0 is not None:
+                q, err = ik_locked(motion, c, tgt, q_prev[c], 5, lock_vals[c])
+                if q is None:
+                    raise RuntimeError(f"{c}@s={s:.3f} {err}")
+                sols = [q]
             else:
                 # 解跳变自动二分细化（12-03）：数值性翻支细分辨率下消失；
                 # 真翻支（限位墙）errm 附上一点/跳变解关节值
@@ -161,6 +203,7 @@ def plan(motion, cur, dist, tcp_speed, common_dir, move_vec=None, center=False):
                                      tgt, BISECT_DEPTH)
                 if sols is None:
                     raise RuntimeError(f"{c}@s={s:.3f} {err}")
+            lims = load_limits()
             for q in sols:
                 if c in q_prev:
                     step = float(np.abs(q - q_prev[c]).max())
@@ -169,13 +212,34 @@ def plan(motion, cur, dist, tcp_speed, common_dir, move_vec=None, center=False):
                     f"{c}_end_effector_mount_link", "base_link", {c: q.tolist()})
                 if st2 != gm.MotionStatus.SUCCESS:
                     raise RuntimeError(f"FK 验证失败 {c}@s={s:.3f}")
+                fkv = np.array(fk, dtype=float)
+                # 全 3D 位置守卫（z 单轴守卫在法线/斜面模式对 x/y 漂移失明，
+                # 12-04 真机实证爪距塌 500mm 级）
+                pe = float(np.linalg.norm(fkv[0:3] - tgt[0:3]))
+                if pe > POS_TOL:
+                    raise RuntimeError(f"位置偏差 {c}@s={s:.3f}: {pe*1000:.1f}mm")
+                # 关节限位裕度预检（饱和=爪距漂移第一根源）
+                if lims and c in lims:
+                    for j, (plb, pub) in enumerate(lims[c]):
+                        if not (plb + LIM_MARGIN <= q[j] <= pub - LIM_MARGIN):
+                            raise RuntimeError(
+                                f"限位预检 {c}@s={s:.3f}: j{j+1}={q[j]:+.3f} "
+                                f"距限位 <{LIM_MARGIN}rad（预测饱和）")
                 ze = abs(float(fk[2]) - tgt[2])
                 z_err_max = max(z_err_max, ze)
                 if ze > Z_TOL:
                     raise RuntimeError(f"z 超差 {c}@s={s:.3f}: {ze*1000:.1f}mm > {Z_TOL*1000:.0f}mm")
                 q_prev[c] = q
+                fk_last[c] = fkv[0:3]
             row_sols[c] = sols
             tgt_prev[c] = tgt
+        # 双爪距漂移守卫（center 模式有意收缩，豁免）
+        if not center and span0 is not None:
+            span_err = abs(float(np.linalg.norm(
+                fk_last["left_arm"] - fk_last["right_arm"])) - span0)
+            if span_err > SPAN_TOL:
+                raise RuntimeError(f"爪距漂移 @s={s:.3f}: "
+                                   f"{span_err*1000:.1f}mm（IK 翻支/限位饱和）")
         # 双臂本格解数可能不同：短侧末解保持补齐
         k = max(len(row_sols["right_arm"]), len(row_sols["left_arm"]))
         ra = row_sols["right_arm"] + [row_sols["right_arm"][-1]] * (k - len(row_sols["right_arm"]))
@@ -188,7 +252,7 @@ def plan(motion, cur, dist, tcp_speed, common_dir, move_vec=None, center=False):
 GRIP_NAMES = ["right_gripper", "left_gripper"]
 
 
-def stream_table(robot, table, dt, grip=None):
+def stream_table(robot, table, dt, grip=None, feedback_cb=None):
     """30Hz 单流下发 14 关节采样表（R1×fr1：每拍 1 点 tfs=dt）。返回 rc。
     grip=(width, speed, effort) 时每拍附带双爪关节（pyi：爪关节 position=
     宽度 m、velocity=速度帽、effort=夹持力上限，三字段均生效）；width 可传
@@ -239,6 +303,12 @@ def stream_table(robot, table, dt, grip=None):
         if st is not None and getattr(st, "value", 0) != 0:
             print(f"\n⚠ batch@i={i} → {st}，停发")
             return 4
+        if feedback_cb is not None:
+            try:
+                feedback_cb(i, table[i])
+            except Exception as exc:
+                print(f"\n⚠ 反馈记录回调失败@i={i}：{exc}（继续下发）",
+                      file=sys.stderr)
         nxt += DT
         slp = nxt - time.perf_counter()
         if slp > 0:
@@ -248,14 +318,164 @@ def stream_table(robot, table, dt, grip=None):
     return 0
 
 
+PROBE_TCP = 0.05         # 探程粗网格（10cm=30 点，零运动速度无意义）
+PROBE_GRID = (0.01, 0.02, 0.04, 0.08, 0.16, 0.32)
+
+
+def _margins_14(table, lims):
+    """14 关节采样表 → 每臂（最小余量 m, 关节号 j+1）。"""
+    out = {}
+    for name, sl in (("right", slice(0, 7)), ("left", slice(7, 14))):
+        best = (9e9, -1)
+        for row in table:
+            for j, (plb, pub) in enumerate(lims[name + "_arm"]):
+                m = min(row[sl][j] - plb, pub - row[sl][j])
+                if m < best[0]:
+                    best = (m, j + 1)
+        out[name] = best
+    return out
+
+
+def _sweep_range(motion, cur, span0, vec, margin, lims):
+    """沿 vec 倍增网格试规划（零运动）→ (最远可行 m, 末点限位摘要, 失败原因)。
+    首个失败档后 4 轮二分细化。margin=守卫阈值（0.05=操作口径 /
+    0.008=数学口径）。"""
+    global LIM_MARGIN
+    last_mg, lo, hi, fail = None, 0.0, None, None
+    for d in PROBE_GRID:
+        LIM_MARGIN = margin
+        try:
+            table, _, _, _, _ = plan(motion, cur, d, PROBE_TCP, True,
+                                     move_vec=vec, span0=span0)
+            last_mg = _margins_14(table, lims)
+            lo = d
+        except Exception as e:
+            hi, fail = d, str(e)
+            break
+    if fail is not None:
+        for _ in range(4):
+            mid = (lo + hi) / 2.0
+            LIM_MARGIN = margin
+            try:
+                table, _, _, _, _ = plan(motion, cur, mid, PROBE_TCP, True,
+                                         move_vec=vec, span0=span0)
+                last_mg = _margins_14(table, lims)
+                lo = mid
+            except Exception:
+                hi = mid
+    return lo, last_mg, fail
+
+
+def _fmt_range(clean_m, mg, fail):
+    s = f"{clean_m*1000:.0f}mm"
+    if mg is not None:
+        s += (f"（限位关节 R j{mg['right'][1]} {mg['right'][0]*1000:.0f} / "
+              f"L j{mg['left'][1]} {mg['left'][0]*1000:.0f}mrad）")
+    if fail is not None:
+        s += f" · 再往上 ✗ {fail[:48]}"
+    return s
+
+
+def probe_range(robot, motion, *, move_dir=None, own_dir=False, own_frame=False,
+                normal_axis="x", grip_mount=0.0):
+    """--probe-range：零运动预演当前姿态的允许平移范围。
+    对所选方向的正/反两个朝向各探两档口径：操作口径（守卫 50mrad，
+    真机可直接跑的距离）与数学口径（守卫 8mrad，IK 理论墙）。"""
+    if move_dir == "center":
+        print("✗ --dir center 是向心收拢，范围语义不同，不支持探程",
+              file=sys.stderr)
+        return 3
+    lims = load_limits()
+    cur = {c: read_ee(motion, c) for c in CHAINS}
+    span0 = float(np.linalg.norm(cur["left_arm"][0:3] - cur["right_arm"][0:3]))
+    move_vec = None
+    if move_dir == "normal":
+        axes = {}
+        for c in CHAINS:
+            qn = cur[c][3:7] / np.linalg.norm(cur[c][3:7])
+            col = quat_to_mat(qn)[:, {"x": 0, "y": 1, "z": 2}[normal_axis]]
+            if grip_mount and normal_axis == "x":
+                zcol = quat_to_mat(qn)[:, 2]
+                col = (col * math.cos(math.radians(grip_mount))
+                       - zcol * math.sin(math.radians(grip_mount)))
+                col = col / np.linalg.norm(col)
+            axes[c] = col
+        v = axes["right_arm"] + axes["left_arm"]
+        if float(np.linalg.norm(v)) < 1e-6:
+            print("✗ 两臂法线轴反向相消，无法取均值", file=sys.stderr)
+            return 3
+        move_vec = v / np.linalg.norm(v)
+        elev = math.degrees(math.asin(max(-1.0, min(1.0, float(move_vec[2])))))
+        azim = math.degrees(math.atan2(float(move_vec[1]), float(move_vec[0])))
+        print(f"[normal] 法线方位 {azim:+.2f}° 仰角 {elev:+.2f}° → 坡度 "
+              f"{abs(90.0 - abs(elev)):.1f}°")
+    elif move_dir:
+        move_vec = {"back":    np.array([-1.0, 0.0, 0.0]),
+                    "forward": np.array([1.0, 0.0, 0.0]),
+                    "left":    np.array([0.0, 1.0, 0.0]),
+                    "right":   np.array([0.0, -1.0, 0.0])}[move_dir]
+        if own_frame:
+            ownp = {c: pull_dir(cur[c]) for c in CHAINS}
+            vv = ownp["right_arm"] + ownp["left_arm"]
+            psi = math.atan2(float(vv[1]), float(vv[0]))
+            ca, sa = math.cos(psi), math.sin(psi)
+            move_vec = np.array([move_vec[0] * ca - move_vec[1] * sa,
+                                 move_vec[0] * sa + move_vec[1] * ca, 0.0])
+    else:
+        own = {c: pull_dir(cur[c]) for c in CHAINS}
+        v = own["right_arm"] + own["left_arm"]
+        move_vec = v / np.linalg.norm(v)        # run() 回撤方向 = −pull 均值
+    if move_dir == "normal":
+        labels = (("外撤（−n̂）", -move_vec), ("压入（+n̂）", move_vec))
+    elif move_dir:
+        labels = ((f"--dir {move_dir}" + ("（own-frame）" if own_frame else ""),
+                   move_vec), ("反向", -move_vec))
+    else:
+        # 无 --dir：run() 回撤 = 沿 −pull 均值；此处 move_vec=+pull 均值
+        labels = (("回撤（−pull 均值）", -move_vec), ("反向（+pull 朝料架）", move_vec))
+    print(f"当前末端 x：右 {cur['right_arm'][0]:+.3f} 左 {cur['left_arm'][0]:+.3f}"
+          f"  span {span0*1000:.0f}mm")
+    for tag, vec in labels:
+        clean, mg, clean_fail = _sweep_range(motion, cur, span0, vec, 0.05, lims)
+        wall, _, wall_fail = _sweep_range(motion, cur, span0, vec, 0.008, lims)
+        vec_s = f"[{', '.join(f'{x:+.2f}' for x in vec)}]"
+        print(f"  {tag} {vec_s}")
+        cs = ("≥" if clean_fail is None else "") + f"{clean*1000:.0f}mm"
+        if mg is not None:
+            cs += (f"（限位关节 R j{mg['right'][1]} {mg['right'][0]*1000:.0f} / "
+                   f"L j{mg['left'][1]} {mg['left'][0]*1000:.0f}mrad）")
+        if clean_fail is not None:
+            cs += f" · 再往上 ✗ {clean_fail[:56]}"
+        print(f"    守卫内干净（50mrad）: {cs}")
+        ws = ("≥" if wall_fail is None else "") + f"{wall*1000:.0f}mm"
+        if wall_fail is not None:
+            ws += f" · 再往上 ✗ {wall_fail[:56]}"
+        print(f"    数学上限（8mrad）  : {ws}")
+    print("（零运动，未下发任何指令）")
+    return 0
+
+
 def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
         move_dir=None, own_frame=False, to_pose=None, grip=None,
-        center_target=None, normal_axis="x",
+        center_target=None, normal_axis="x", lock_j6=False, grip_mount=0.0,
+        slope_assumed=None, azim_assumed=None, lim_margin=None,
         yes=False, dry_run=False, settle=True):
     """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
     to_pose=poses.yaml 档位名：距离自动算——档位关节 FK 出目标 x 平面，回撤到
     两末端所在 x 与目标平面重合（pose_prep 后的标准收尾，12-02 用户定案）。
-    grip=(width, speed, effort) 时运动全程双爪挤压防滑。"""
+    grip=(width, speed, effort) 时运动全程双爪挤压防滑。
+    lock_j6=True：定自由度模式，双臂 j6 钉死当前值求解（贴限位姿态防漂移）。
+    grip_mount：新爪安装角 deg（绕法兰 y 的物理前向偏转，12-10 实测 20.5）——
+    normal 模式的法线估计用物理前向（法兰x·cosδ − 法兰z·sinδ）代替裸法兰 x；
+    0=旧爪行为。仅影响 normal_axis='x' 路径。
+    slope_assumed：normal 模式回退法线仰角按此坡度假设取（90−slope），方位角
+    沿用现测（12-11：贴平前现测仰角偏浅 55.5°，按 27° 假设抬到 63° 让件底
+    让开承重台；相对真销轴仅偏 ~1.5°）；None=用现测爪朝向。
+    azim_assumed：normal 方位角假设 deg（回撤先行时爪还没对齐、朝向不可靠——
+    12-11 复位态实测偏 −5.2°，直接假设料架方位 0；None=沿用现测）。"""
+    global LIM_MARGIN
+    if lim_margin is not None:
+        LIM_MARGIN = lim_margin   # 本次调用覆盖保护带（贴边构型收拢用小余量）
     try:
         time.sleep(1.0 if settle else 0.2)
 
@@ -280,7 +500,16 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
             axes = {}
             for c in CHAINS:
                 qn = cur[c][3:7] / np.linalg.norm(cur[c][3:7])
-                axes[c] = quat_to_mat(qn)[:, axis_idx]
+                col = quat_to_mat(qn)[:, axis_idx]
+                if grip_mount and axis_idx == 0:
+                    # 新爪安装角修正（12-10 实测 δ=20.5）：物理前向 =
+                    # 法兰x·cosδ − 法兰z·sinδ（同向安装均值不抵消 δ，
+                    # 实证坡度读数 54.6°→修正后应回落 ~30°）
+                    zcol = quat_to_mat(qn)[:, 2]
+                    col = (col * math.cos(math.radians(grip_mount))
+                           - zcol * math.sin(math.radians(grip_mount)))
+                    col = col / np.linalg.norm(col)
+                axes[c] = col
             v = axes["right_arm"] + axes["left_arm"]
             ln = float(np.linalg.norm(v))
             if ln < 1e-6:
@@ -298,6 +527,21 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
             print(f"[normal] 法线（{normal_axis} 轴均值）方位角 {azim:+.2f}° "
                   f"仰角 {elev:+.2f}° → 斜面与水平面夹角 "
                   f"{abs(90.0 - abs(elev)):.2f}°", flush=True)
+            if slope_assumed is not None or azim_assumed is not None:
+                # 回退法线按假设取（仰角=90−坡度假设；方位角可假设）：
+                # 对齐/贴平前爪朝向不可靠（12-11 真机仰角偏浅 6°、复位态
+                # 方位角偏 5°），回撤先行时方向必须与爪状态解耦
+                az_e = azim if azim_assumed is None else float(azim_assumed)
+                el_e = (elev if slope_assumed is None
+                        else slope_assumed - 90.0)        # into-slope 同号
+                ea = math.radians(el_e)
+                n_hat = np.array(
+                    [math.cos(ea) * math.cos(math.radians(az_e)),
+                     math.cos(ea) * math.sin(math.radians(az_e)),
+                     math.sin(ea)])
+                tag = "[dir-assumed]" if azim_assumed is not None else "[slope-assumed]"
+                print(f"{tag} 回退法线按假设取：仰角 {elev:+.2f}° → {el_e:+.2f}°，"
+                      f"方位角 {azim:+.2f}° → {az_e:+.2f}°", flush=True)
             move_vec = n_hat                       # 折叠符号见 dist 赋值处
         if move_dir and not center and not normal:
             move_vec = {"back":    np.array([-1.0, 0.0, 0.0]),
@@ -391,9 +635,21 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
                 print("已在该平面（≤5mm），无需后退。")
                 return 0
 
+        span0 = float(np.linalg.norm(
+            cur["left_arm"][0:3] - cur["right_arm"][0:3]))
+        q0 = None
+        if lock_j6:
+            q0 = {}
+            for c in CHAINS:
+                names = [f"{c}_joint{i}" for i in range(1, 8)]
+                q0[c] = np.array(robot.get_joint_positions(joint_names=names),
+                                 dtype=float)
+            print(f"[lock-j6] 双臂 j6 钉死：右 {q0['right_arm'][5]:+.3f} / "
+                  f"左 {q0['left_arm'][5]:+.3f}（定自由度求解，无碰撞检查）")
         table, dt, j_step_max, z_err_max, dirs = plan(
             motion, cur, dist, tcp_speed,
-            common_dir=not own_dir, move_vec=move_vec, center=center)
+            common_dir=not own_dir, move_vec=move_vec, center=center,
+            span0=span0, q0=q0, lock_j6=lock_j6)
         n = len(table)
         print(f"\n规划完成（{time.monotonic()-t0:.1f}s，零运动）：")
         if center:
@@ -429,6 +685,9 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
         if rc:
             return rc
         fin = {c: read_ee(motion, c) for c in CHAINS}
+        span_fin = float(np.linalg.norm(
+            fin["left_arm"][0:3] - fin["right_arm"][0:3]))
+        dspan = (span_fin - span0) * 1000
         print("\n完成。末端终位：")
         ok = True
         for c in CHAINS:
@@ -437,12 +696,17 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
                   if sx is not None else "")
             print(f"  {c:9s} pos [{', '.join(f'{v:+.4f}' for v in fin[c][0:3])}]  "
                   f"z 总漂移 {dz:+.2f}mm{ex}")
-            if abs(dz) > 5.0:
+            # normal 模式 z 有意随斜面走，不设水平 z 判据
+            if not normal and abs(dz) > 5.0:
                 ok = False
             if sx is not None and abs(fin[c][0] - sx[c]) > 0.01:
                 ok = False
-        tag = "z 高度保持" + ("；平面落位" if sx is not None else "") + \
-            (" 合格 ✓" if ok else " ⚠ 超差，检查")
+        # 爪距守卫：刚体平移全程恒距（normal 模式同样适用）
+        if abs(dspan) > 5.0:
+            ok = False
+        tag = ("z 高度保持" + ("；平面落位" if sx is not None else "") +
+               f"；爪距 {span0*1000:.1f}→{span_fin*1000:.1f}mm（Δ{dspan:+.2f}）" +
+               (" 合格 ✓" if ok else " ⚠ 超差，检查"))
         print(tag)
         return 0
     except KeyboardInterrupt:
@@ -454,6 +718,7 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
 
 
 def main():
+    global LIM_MARGIN
     ap = argparse.ArgumentParser(description="双臂真·同步恒高直线回撤（共享时间轴单流）")
     ap.add_argument("--distance", type=float, default=None,
                     help="总回撤距离 m（默认 0.10；与 --to 互斥）")
@@ -485,7 +750,27 @@ def main():
     ap.add_argument("--grip-effort", type=float, default=60.0, help="爪夹持力上限 N·m（上限 100）")
     ap.add_argument("--dry-run", action="store_true", help="只规划打印，不运动")
     ap.add_argument("--yes", action="store_true", help="跳过回车确认")
+    ap.add_argument("--lim-margin", type=float, default=LIM_MARGIN,
+                    help="关节距限位安全裕度 rad（默认 0.05；贴墙姿态探边测试可放低）")
+    ap.add_argument("--lock-j6", action="store_true",
+                    help="定自由度求解：双臂 j6 钉死当前值（冗余自由度贴限位时"
+                         "防零空间漂移推过墙；⚠ 无碰撞检查，限走廊内小步长平移）")
+    ap.add_argument("--probe-range", action="store_true",
+                    help="零运动探程：对当前方向正/反两个朝向各报"
+                         "「守卫内干净距离（50mrad）/数学上限（8mrad）」"
+                         "（--dir normal = 外撤/压入；--distance 被忽略）")
+    ap.add_argument("--grip-mount", type=float, default=20.5,
+                    help="新爪安装角 deg（绕法兰 y 的物理前向偏转，12-10 实测"
+                         "20.5；normal 模式法线估计自动修正；0=旧爪行为）")
+    ap.add_argument("--slope-assumed", type=float, default=None,
+                    help="normal 回退法线仰角按此坡度假设取（90−slope，方位角"
+                         "沿用现测；贴平前现测偏浅时用它抬仰让件底让台；缺省="
+                         "用现测爪朝向）")
+    ap.add_argument("--azim-assumed", type=float, default=None,
+                    help="normal 回退法线方位角假设 deg（回撤先行时爪未对齐、"
+                         "朝向不可靠，直接假设料架方位；缺省=用现测）")
     args = ap.parse_args()
+    LIM_MARGIN = args.lim_margin
 
     grip = None
     if args.grip_pct is not None:
@@ -503,9 +788,19 @@ def main():
             print("✗ robot init 失败"); return 2
         if not motion.init():
             print("✗ motion init 失败（service_motion_plan 没跑？）"); return 2
+        if args.probe_range:
+            if args.to:
+                print("✗ --probe-range 与 --to 不兼容", file=sys.stderr)
+                return 3
+            return probe_range(robot, motion, move_dir=args.dir,
+                               own_dir=args.own_dir, own_frame=args.own_frame,
+                               normal_axis=args.normal_axis,
+                               grip_mount=args.grip_mount)
         return run(robot, motion, distance=args.distance, tcp_speed=args.tcp_speed,
                    own_dir=args.own_dir, move_dir=args.dir, own_frame=args.own_frame,
                    center_target=args.center_target, normal_axis=args.normal_axis,
+                   lock_j6=args.lock_j6, grip_mount=args.grip_mount,
+                   slope_assumed=args.slope_assumed, azim_assumed=args.azim_assumed,
                    to_pose=args.to, grip=grip, yes=args.yes, dry_run=args.dry_run)
     finally:
         robot.request_shutdown()

@@ -13,6 +13,12 @@
   python restore_resident.py                     # 常驻
   python restore_resident.py --once              # 触发一次后退出（测试）
   python restore_resident.py --no-pre            # 手上无件：跳过张爪+收拢
+  数采循环（12-11 定案）：记录→保存→复位→**摇操侧重新使能**→接着摇。
+  （复位后摇操不重新使能=绑定失效无反应；reload 兜底已实验判死勿再试）
+数采模式（无 service_motion_plan，12-11 起全功能可用）：
+  裸跑=张爪 ∥ 向心收拢（kin_local 本地数值 IK，对拍 PASS）→ 复位，与
+  WORKING 模式行为一致，采集全循环不必切 WORKING。
+  --open-release 仍保留=跳过收拢只松爪复位（件已放稳时用）。
 """
 from __future__ import annotations
 
@@ -32,6 +38,8 @@ TORSO_JOINT = "torso_lift_joint1"
 ARMS = ("right_arm", "left_arm")
 GRIP_CTRLS = ("right_gripper_ctrl", "left_gripper_ctrl")
 GRIPS = ("right_gripper", "left_gripper")
+# omnilink 2.3.6 就绪门禁要求接管前控制器 running，复位后不再 stop+release
+KEEP_CTRL = True
 
 
 def read_key(timeout=0.4):
@@ -74,9 +82,16 @@ def restore_torso(robot, torso_val):
 
 
 def release_all(robot):
-    """复位后归还控制器权限（摇操方可直接接管）。
+    if KEEP_CTRL:
+        print("[ctrl] keep-running: 跳过 stop/release（2.3.6 门禁要求）", flush=True)
+        return
+    """复位后归还控制器权限。
     ⚠ release_controller 收组名（"right_arm"）非 ctrl 全名——传 ctrl 全名
-    =INVALID_INPUT（12-04 真机实证）。"""
+    =INVALID_INPUT（12-04 真机实证）。
+    ⚠ acquire 在 WBCS 层是系统级切换（与 switch_controller 同一请求），
+    释放后摇操侧绑定失效且不会自愈——**正解=摇操侧重新使能即接管**
+    （12-11 真机定案）；reload_controller 兜底实验=各组全 FAULT 无效，
+    勿再试。数采循环=记录→保存→复位→重新使能→接着摇。"""
     for g in ARMS + ("torso",) + GRIPS:
         try:
             print(f"[ctrl] stop {g} → {robot.stop_controller(g)}", flush=True)
@@ -111,30 +126,104 @@ def open_grippers(robot, width, effort=10.0, seconds=2.0):
         print(f"[grip] {n} 回读 {w*1000:.1f} mm（目标 {width*1000:.1f}）", flush=True)
 
 
+def center_local(robot, center_target):
+    """数采模式向心收拢（kin_local 数值 IK，无 motion 服务依赖）。
+    与 retract --dir center 同语义：双臂 EE 水平朝装配中点收拢到半距
+    center_target，z 与姿态冻结；30Hz 关节流。FK/IK 全走本地孪生 URDF
+    （12-11 对拍 PASS：使用域 200/200 逐位一致）。"""
+    import numpy as np
+    from kin_local import fk, ik_arm, load_limits
+    from retract_arms_sync import stream_table
+    lims = load_limits()
+    torso_h = float(robot.get_joint_positions(joint_names=[TORSO_J])[0])
+    cur_q, ee = {}, {}
+    for c in ARMS:
+        names = [f"{c}_joint{i}" for i in range(1, 8)]
+        q = np.array(robot.get_joint_positions(joint_names=names), dtype=float)
+        cur_q[c] = q
+        qmap = dict(zip(names, q.tolist()))
+        qmap[TORSO_J] = torso_h
+        pr, qr = fk(qmap, f"{c}_end_effector_mount_link")
+        ee[c] = (pr, qr)
+    mid = (ee["right_arm"][0] + ee["left_arm"][0]) / 2.0
+    span = float(np.linalg.norm(ee["left_arm"][0] - ee["right_arm"][0]))
+    dist = max(0.0, span / 2.0 - center_target)
+    print(f"[center-local] 爪距 {span*1000:.0f}mm → 目标半距 "
+          f"{center_target*1000:.0f}mm（每侧收拢 {dist*1000:.1f}mm）", flush=True)
+    if dist <= 0.005:
+        print("已在目标内（每侧差 ≤5mm），无需收拢。")
+        return 0
+    n = max(2, int(dist / 0.08 * 30))
+    table, seed = [], {c: cur_q[c].copy() for c in ARMS}
+    for i in range(1, n + 1):
+        d = dist * i / n
+        row = []
+        for c in ARMS:
+            v = np.array([mid[0] - ee[c][0][0], mid[1] - ee[c][0][1], 0.0])
+            ln = float(np.linalg.norm(v))
+            if ln < 1e-6:
+                print("✗ 已在装配中点，无法向心收拢", file=sys.stderr)
+                return 3
+            q, info = ik_arm(ee[c][0] + v / ln * d, ee[c][1], seed[c],
+                             torso_h, c, lims.get(c))
+            if q is None:
+                print(f"✗ {c} 收拢 IK 失败@{d*1000:.0f}mm：{info}", file=sys.stderr)
+                return 1
+            row.append(q)
+            seed[c] = q
+        table.append(np.concatenate([row[0], row[1]]))
+    print(f"规划 {len(table)} 点 @30Hz（{len(table)/30:.1f}s），下发中…")
+    for ctrl in ("right_arm_pvt_ctrl", "left_arm_pvt_ctrl"):
+        robot.acquire_controller(ctrl)
+        st = robot.start_controller(ctrl.replace("_pvt_ctrl", ""))
+        if st is not None and getattr(st, "value", 0) != 0:
+            print(f"✗ {ctrl} start 失败：{st}", file=sys.stderr)
+            return 6
+    rc = stream_table(robot, table, 1.0 / 30.0)
+    if rc:
+        print(f"✗ 下发中断 rc={rc}", file=sys.stderr)
+        return rc
+    time.sleep(0.3)
+    print("[center-local] 向心收拢完成 ✓")
+    return 0
+
+
 def do_restore(robot, motion, pose, args):
     t0 = time.monotonic()
     th = None
     if not args.no_pre:
         if motion is None:
-            print("✗ motion 服务不可用，无法向心收拢脱件；手上无件可加 "
-                  "--no-pre 跳过前置（带件时勿跳！），或退出本工具切回"
-                  "WORKING 模式等 service_motion_plan 起来", file=sys.stderr)
-            return 4
-        # 预①张爪与预②向心收拢并行（爪线程独立组接口，臂收拢走主线程）
-        print("─ 预复位：张爪 ∥ 向心收拢（并行）", flush=True)
-        th = threading.Thread(target=open_grippers,
-                              args=(robot, args.open_width), daemon=True)
-        th.start()
-        import retract_arms_sync
-        rc = retract_arms_sync.run(robot, motion, move_dir="center",
-                                   center_target=args.center_target,
-                                   tcp_speed=0.08, yes=True,
-                                   settle=False)
-        th.join(timeout=6.0)
-        if rc != 0:
-            print(f"✗ 向心收拢失败 rc={rc}（不执行复位，保持现状）", file=sys.stderr)
-            release_all(robot)
-            return rc
+            # 数采模式（无 service_motion_plan）：向心收拢走 kin_local 本地
+            # 数值 IK（12-11 对拍 PASS），行为与 WORKING 模式一致——张爪∥收拢
+            print("─ 数采模式：张爪 ∥ 向心收拢（本地运动学 kin_local）",
+                  flush=True)
+            th = threading.Thread(target=open_grippers,
+                                  args=(robot, args.open_width), daemon=True)
+            th.start()
+            rc = center_local(robot, args.center_target)
+            th.join(timeout=6.0)
+            if rc != 0:
+                print(f"✗ 本地向心收拢失败 rc={rc}（不执行复位，保持现状）",
+                      file=sys.stderr)
+                release_all(robot)
+                return rc
+        else:
+            # 预①张爪与预②向心收拢并行（爪线程独立组接口，臂收拢走主线程）
+            print("─ 预复位：张爪 ∥ 向心收拢（并行）", flush=True)
+            th = threading.Thread(target=open_grippers,
+                                  args=(robot, args.open_width), daemon=True)
+            th.start()
+            import retract_arms_sync
+            rc = retract_arms_sync.run(robot, motion, move_dir="center",
+                                       center_target=args.center_target,
+                                       tcp_speed=0.08, yes=True,
+                                       lim_margin=args.center_lim_margin,
+                                       settle=False)
+            th.join(timeout=6.0)
+            if rc != 0:
+                print(f"✗ 向心收拢失败 rc={rc}（不执行复位，保持现状）", file=sys.stderr)
+                release_all(robot)
+                return rc
     print("─ 复位：双臂+躯干 → 存档姿态", flush=True)
     rc = restore_arms_stream(pose, list(ARMS), speed=args.speed, yes=True,
                              robot=robot)
@@ -167,8 +256,15 @@ def main():
     ap.add_argument("--center-target", type=float, default=0.20,
                     help="预复位②收拢目标半距：每爪距装配中点 X m（默认 0.20="
                          "终态爪距 40cm，用户定案）；已在目标内则不动（防碰撞）")
+    ap.add_argument("--center-lim-margin", type=float, default=0.05,
+                    help="收拢限位预检保护带 rad（默认 0.05；摇操贴边构型 j2/"
+                         "j4 离限位 <50mrad 会拒动，可降到 0.02 放行）")
     ap.add_argument("--no-pre", action="store_true",
                     help="跳过张爪+向心收拢（手上无件时）")
+    ap.add_argument("--open-release", action="store_true",
+                    help="数采模式（motion 不可用）专用：件已用摇操放稳后，"
+                         "松爪脱件+复位（跳过向心收拢；不带此旗标时 motion "
+                         "不可用=拒绝执行防误触）")
     ap.add_argument("--once", action="store_true", help="复位一次后退出（测试用）")
     args = ap.parse_args()
     args.open_width = 0.007 + max(0.0, min(100.0, args.open_pct)) / 100.0 * 0.103
