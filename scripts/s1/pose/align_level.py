@@ -27,9 +27,10 @@ try:
     import galbot_sdk.s1 as gm
     from galbot_sdk.s1 import GalbotMotion, GalbotRobot
     sys.path.insert(0, __file__.rsplit("/", 1)[0])
-    from retract_arms_sync import stream_table
+    # retract_arms_sync.stream_table 改为使用处懒加载（12-03）：本模块被
+    # retract import（解跳变二分公共层），模块级互引=循环导入
 except ImportError as e:
-    raise SystemExit(f"依赖缺失（galbot_sdk 或同目录 retract_arms_sync）：{e}")
+    raise SystemExit(f"依赖缺失（galbot_sdk）：{e}")
 
 POSES = Path(__file__).resolve().parent / "poses.yaml"
 REF_POSE = "pick_1_warm"
@@ -207,6 +208,7 @@ def main():
               f"关节步峰值 {j_step_max*1000:.1f}mrad")
         if not args.yes:
             input("规划通过，回车开始执行…")
+        from retract_arms_sync import stream_table   # 懒加载防循环导入
         rc = stream_table(robot, samples, 1.0 / HZ)
         if rc:
             return rc
@@ -230,6 +232,108 @@ def main():
         robot.request_shutdown()
         robot.wait_for_shutdown()
         robot.destroy()
+
+
+# ---------------------------------------------------------------- 解跳变二分
+
+BISECT_DEPTH = 3                      # 解跳变二分层数（3 层=局部加密至 ~8×）
+
+
+def nlerp_quat(qa, qb, t):
+    """四元数归一化线性插值（相邻网格点角差 <1°，nlerp 误差可忽略）。"""
+    qa = qa / np.linalg.norm(qa)
+    qb = qb / np.linalg.norm(qb)
+    if float(np.dot(qa, qb)) < 0.0:
+        qb = -qb
+    qm = qa + (qb - qa) * t
+    return qm / np.linalg.norm(qm)
+
+
+def ik_chain(motion, chain, t_a, q_a, t_b, depth):
+    """从解 q_a（对应 EE 目标 t_a=[pos,quat]）出发连续解到目标 t_b。
+    相邻解跳变 >JOINT_STEP_CAP 时在目标空间二分插中间点递归——数值性翻支
+    在细分辨率下消失；depth 用尽仍跳变=真解分支不连通（限位墙），返回
+    None，errm 附上一点/跳变解的关节值供诊断。"""
+    q, errm = ik_with_retry(motion, chain, t_b, q_a, check_step=False)
+    if q is None:
+        return None, errm
+    if float(np.abs(q - q_a).max()) <= JOINT_STEP_CAP:
+        return [q], None
+    if depth <= 0:
+        return None, (f"二分 {BISECT_DEPTH} 层后仍跳变 "
+                      f"{float(np.abs(q - q_a).max()):.3f}rad（真翻支）"
+                      f"  上一点={['%+.3f' % v for v in q_a]}"
+                      f"  跳变解={['%+.3f' % v for v in q]}")
+    t_m = np.concatenate([(t_a[:3] + t_b[:3]) / 2.0,
+                          nlerp_quat(t_a[3:7], t_b[3:7], 0.5)])
+    left, err = ik_chain(motion, chain, t_a, q_a, t_m, depth - 1)
+    if left is None:
+        return None, err
+    right, err = ik_chain(motion, chain, t_m, left[-1], t_b, depth - 1)
+    if right is None:
+        return None, err
+    return left + right, None
+
+
+def ik_locked(motion, chain, tgt, q_seed, lock_idx, lock_val,
+              pos_tol=3e-4, rot_tol=5e-4, iters=50, clamp_margin=0.01):
+    """定自由度 IK：钉死 lock_idx 关节、对剩余 6 关节做数值雅可比阻尼
+    牛顿，位姿残差→0。用途：冗余自由度（如 j6）静止已贴限位时，SDK
+    全自由度 IK 的零空间漂移会把该关节推过墙——钉死后解成为孤立分支，
+    不再漂移（12-04 斜面撤离场景用户提出）。
+    q_seed=上一点全 7 关节（连续性种子）；失败返回 (None, 原因)。
+    ⚠ 无碰撞检查（SDK IK 有）——限贴面走廊内小步长平移场景。"""
+    from retract_arms_sync import load_limits    # 懒加载断循环导入
+    q = np.array(q_seed, dtype=float)
+    q[lock_idx] = float(lock_val)
+    free = [k for k in range(7) if k != lock_idx]
+    lims = load_limits().get(chain)
+    tgt = np.asarray(tgt, dtype=float)
+    R_t, p_t = quat_to_R(tgt[3:7]), tgt[0:3]
+
+    def residual(qv):
+        st, fk = motion.forward_kinematics(
+            f"{chain}_end_effector_mount_link", "base_link",
+            {chain: qv.tolist()})
+        if st != gm.MotionStatus.SUCCESS:
+            raise RuntimeError(f"FK 失败 {chain}")
+        f = np.asarray(fk, dtype=float)
+        e_p = f[0:3] - p_t
+        Re = R_t @ quat_to_R(f[3:7]).T           # world 系误差旋转 fk→tgt
+        tr = min(1.0, max(-1.0, (float(np.trace(Re)) - 1.0) / 2.0))
+        ang = math.acos(tr)
+        if ang < 1e-8:
+            e_r = np.zeros(3)
+        else:
+            e_r = ang / (2.0 * math.sin(ang)) * np.array(
+                [Re[2, 1] - Re[1, 2], Re[0, 2] - Re[2, 0],
+                 Re[1, 0] - Re[0, 1]])
+        return np.concatenate([e_p, e_r])
+
+    e = residual(q)
+    for _ in range(iters):
+        if (float(np.linalg.norm(e[0:3])) < pos_tol
+                and float(np.linalg.norm(e[3:6])) < rot_tol):
+            return q, None
+        J = np.zeros((6, 6))
+        for c, k in enumerate(free):
+            dq = np.zeros(7)
+            dq[k] = 1e-5
+            J[:, c] = (residual(q + dq) - e) / 1e-5
+        dq_free = -np.linalg.solve(J.T @ J + 1e-6 * np.eye(6), J.T @ e)
+        n = float(np.linalg.norm(dq_free))
+        if n > 0.05:
+            dq_free *= 0.05 / n
+        for c, k in enumerate(free):
+            q[k] += dq_free[c]
+            if lims:
+                plb, pub = lims[k]
+                q[k] = min(max(q[k], plb + clamp_margin), pub - clamp_margin)
+        q[lock_idx] = float(lock_val)
+        e = residual(q)
+    return None, (f"定自由度 IK 不收敛：pos {np.linalg.norm(e[0:3])*1000:.2f}mm "
+                  f"rot {np.linalg.norm(e[3:6])*1000:.2f}mrad "
+                  f"j{lock_idx+1}={float(lock_val):+.3f}（钉死）")
 
 
 if __name__ == "__main__":

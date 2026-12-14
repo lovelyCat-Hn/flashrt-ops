@@ -33,7 +33,7 @@ try:
     import galbot_sdk.s1 as gm
     from galbot_sdk.s1 import GalbotMotion, GalbotRobot
     sys.path.insert(0, __file__.rsplit("/", 1)[0])
-    from align_level import ik_with_retry, read_ee
+    from align_level import BISECT_DEPTH, ik_chain, ik_with_retry, read_ee
     from align_yaw import quat_mul, quat_to_R
     from sync_rotate import rot_z_xy
     from retract_arms_sync import stream_table
@@ -47,42 +47,6 @@ SPAN_TOL = 0.002       # 夹持点距形变守卫 m
 JOINT_STEP_CAP = 0.05
 ANG_TOL = 0.2          # 度，已到位判据
 CHAINS = ("right_arm", "left_arm")
-BISECT_DEPTH = 3                      # 解跳变二分层数（3 层=局部加密至 ~8×）
-
-
-def nlerp_quat(qa, qb, t):
-    """四元数归一化线性插值（相邻网格点角差 <1°，nlerp 误差可忽略）。"""
-    qa = qa / np.linalg.norm(qa)
-    qb = qb / np.linalg.norm(qb)
-    if float(np.dot(qa, qb)) < 0.0:
-        qb = -qb
-    qm = qa + (qb - qa) * t
-    return qm / np.linalg.norm(qm)
-
-
-def ik_chain(motion, c, t_a, q_a, t_b, depth):
-    """从解 q_a（对应 EE 目标 t_a）出发连续解到目标 t_b（7 维 [pos,quat]）。
-    相邻解跳变 >JOINT_STEP_CAP 时在目标空间二分插中间点递归——数值性翻支
-    在细分辨率下消失；depth 用尽仍跳变=真解分支不连通，返回 None。"""
-    q, errm = ik_with_retry(motion, c, t_b, q_a, check_step=False)
-    if q is None:
-        return None, errm
-    if float(np.abs(q - q_a).max()) <= JOINT_STEP_CAP:
-        return [q], None
-    if depth <= 0:
-        return None, (f"二分 {BISECT_DEPTH} 层后仍跳变 "
-                      f"{float(np.abs(q - q_a).max()):.3f}rad（真翻支）"
-                      f"  上一点={['%+.3f' % v for v in q_a]}"
-                      f"  跳变解={['%+.3f' % v for v in q]}")
-    t_m = np.concatenate([(t_a[:3] + t_b[:3]) / 2.0,
-                          nlerp_quat(t_a[3:7], t_b[3:7], 0.5)])
-    left, err = ik_chain(motion, c, t_a, q_a, t_m, depth - 1)
-    if left is None:
-        return None, err
-    right, err = ik_chain(motion, c, t_m, left[-1], t_b, depth - 1)
-    if right is None:
-        return None, err
-    return left + right, None
 
 
 def run(robot, motion, *, angle=-4.0, samples=45, grip=None, pivot="left",
