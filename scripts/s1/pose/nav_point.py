@@ -335,12 +335,15 @@ def do_go(opts, label):
     speed = opts["speed"]
     max_vel = np.array([speed, speed, min(0.5, speed * 1.5)], dtype=np.float64)
     timeout = opts["timeout"]
-    print("[nav] 下发 pose_frame=map omni_plan=%s max_vel=%s timeout=%.0fs"
-          % (opts["omni"], max_vel.round(3).tolist(), timeout))
+    print("[nav] 下发 pose_frame=map omni_plan=%s max_vel=%s timeout=%.0fs "
+          "collision_check=%s"
+          % (opts["omni"], max_vel.round(3).tolist(), timeout,
+             "off" if opts["no_col"] else "on"))
 
     t0 = time.time()
     res = nav.navigate_to_goal_v2(goal, max_vel, pose_frame="map",
-                                  enable_collision_check=True, is_blocking=False,
+                                  enable_collision_check=not opts["no_col"],
+                                  is_blocking=False,
                                   timeout=timeout, omni_plan=opts["omni"])
     print("[nav] 返回", res)
 
@@ -385,7 +388,7 @@ def do_go(opts, label):
                 break
         except Exception:
             pass
-        if still >= 1.6 and el > 1.0:
+        if still >= 1.6 and el > 8.0:
             stopped = True
             break
 
@@ -417,7 +420,8 @@ def do_go(opts, label):
 
 def parse(argv):
     opts = {"file": DEFAULT_FILE, "note": "", "force": False, "speed": 0.2,
-            "omni": False, "dry": False, "timeout": 120.0, "ignore_map": False}
+            "omni": False, "dry": False, "timeout": 120.0, "ignore_map": False,
+            "no_col": False}
     pos = []
     i = 0
     while i < len(argv):
@@ -438,6 +442,11 @@ def parse(argv):
             opts["timeout"] = float(argv[i + 1]); i += 2
         elif a == "--ignore-map":
             opts["ignore_map"] = True; i += 1
+        elif a == "--no-col":
+            # 关导航执行期碰撞检查（12-16：贴墙站位点如 pick_1 离料架墙
+            # 0.42m < chassis_radius 0.591m，碰撞检查开着永远进不去；
+            # 现场确认无实物后临时用，用完恢复默认）
+            opts["no_col"] = True; i += 1
         elif a in ("-h", "--help"):
             print(__doc__)
             sys.exit(0)
