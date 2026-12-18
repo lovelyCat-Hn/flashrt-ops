@@ -1,79 +1,32 @@
-# S1 推理执行器共用档案——两个读者：run_s1_loop.py（适配器版，内联预扫描
-# 只取它认识的键）与 run_s1_loop_traj.py（G1 traj 直移植版，s1_config 全量
-# 三态回填）。键名与 G1 config/g1.toml [lerobot] 对齐体系
-# （docs/lerobot-alignment.md）。顶层键 = CLI dest 名；CLI 显式传参覆盖 toml；
-# 文件不存在则全用内置默认（s1_config.BUILTIN 镜像本文件）。
-
+# S1 配置；键说明与 warm_pose 模板见 KEYS.md
 policy = "pi05"
 ckpt = "/home/galbot/model_weights/pi05/S1_run_20261028_121132_b3f637a6_010000/pretrained_model"
-prompt = "test"                          # 训练 task 字符串（tasks.parquet 全库唯一；in-distribution）
+prompt = "test"
 rounds = 200
-ctrl_hz = 30.0                           # 行节拍（traj 脚本 dest=fps；勿降速=时间维 OOD）
-
-# 水位=预取触发阈值（G1 traj 同名语义）：0=换块即预取（本块第 0 步下发后
-# 立即后台起跑下一块推理，块长≈推理时延）；N=消费到第 K 步起跑。
-# 换块=推理落地即整块换入弃尾；星饿超 starve-limit（CLI，默认 2.0s）停环
+ctrl_hz = 30.0
 execute_actions_per_chunk = 0
-# 行内插值帧数（10-30 五角闭环定案 =1 现役）：单点也带 tfs=T 斜坡时间轴，
-# 真机静（五角：①单点tfs0响/③全零tfs响/②R2fr8静/④R1fr2静/⑤R1fr1静——
-# 时间轴存在性=唯一必要条件，点数/窗长/合批全非自变量）。fr1=无插值最简、
-# 目标最新鲜；fr2~8=样条弧线备档（块内见「折线感」时升档）
 frames_per_row = 1
-# 跨行攒批行数 R（10-30 定案 =1 现役）：R=1 每拍一包（本拍帧+时间轴）；
-# R>1 攒 R 拍并一包（窗口 R×tick）——真机 R1/R2 均验静，取最简。爪流/
-# warm/复位不受此键影响
 rows_per_cmd = 1
-# rad/步（同事 control 段同名键同值；对原始增量 0.00% 截断=封版）
 max_joint_delta_per_step = 0.05
-# 行目标 EMA（同事 action_filter.lowpass.alpha 同名）：α=新样本权重；
-# S1 初档 0.1（用户定案 2026-10-28；G1 现役 0.3，首跑后可 A/B）
 filter_alpha = 0.1
-
-# ── 爪（关节流=traj 标准）──
-grip_velocity = 0.05                     # m/s 速度帽（pyi：爪维 velocity/effort 生效）
-grip_effort = 10
-
-# ── traj 标准配方键（G1 [lerobot] 定档；run_s1_loop.py 不消费，忽略即可）──
-skip_frames = true                       # 换块跳帧安装（水位 0 的官配对）
-# 换块融合（真机 A/B 定案 10-30）：weighted_average=混接 crossfade 0.3旧/0.7新
-# + EMA 双层【现役】——latest_only（缝只留 EMA 单层，10-30 午间试过）真机用户
-# 判「没有之前的好」，判退；双层胜单层，缝上的旧流惯性项要留
+grip_velocity = 0.05
+grip_effort = 100
+skip_frames = true
 aggregate_fn = "weighted_average"
-cmd_every = 1                            # 纯流式直发
+cmd_every = 1
 burst_reserve_ms = 0.0
-cache_frames = 1                         # 2 已判死（G1 9/30 实录）
+cache_frames = 1
 max_excursion = 3.0
-# S1 判读（勿照抄 G1 定档的键）：
-grip_state_cmd = false                   # state 爪维喂实时回读（SDK 爪回读滞后未测，首跑专项核查）
-nav_suspend = false                      # S1 无导航栈，旗标 no-op（兼容档键）
-execution_horizon = 10                   # RTC 引导窗（11-12 定档）：在役 ckpt b3f637a6_010000
-                                         # =RTC 训练款（train_config rtc_training_max_delay=15，
-                                         # 与 030000 同 run），推理必带 10（训练 15 拍、推理 p50
-                                         # ~10 拍域内）。换非 RTC 权重须改回 0。
-                                         # 注：本 ckpt 目录名无 "rtc" 字样，启动会打
-                                         # ⚠ 命名提醒=已知误报（纯 print 不拦，010000
-                                         # 实为 RTC 款，11-02 train_config 实锤）。
-head_crop = false                        # S1 训练口径=4:3 letterbox 全幅
+grip_state_cmd = false
+nav_suspend = false
+execution_horizon = 10
+head_crop = false
+dump_frames = false
+dump_frames_dir = "~/data/frames"
 
-# ── G1 [lerobot] 键的 S1 判读（无对应=刻意不带，非遗漏）──
-#   subtask_every              : fineart System 2 降频键（适配器版语义=每 N 轮；
-#                                traj 版同键名顶层可写，语义=每 N 块 re-plan；
-#                                traj 版开 System 2 须配 subtask_goal，11-10）
-#   live_frames                : 适配器版合成图开关；traj 版取图即真实相机
-#                                （冻结守卫常开），无此概念
-#   execution_horizon = 10     : 同上 execution_horizon=0 判读
-
-# ── warm 就位/归位姿态覆盖（工作人员自配）────────────────────────────
-# 缺省（整段注释或删段）= policies/base.py 烘档 S1_HOME_POSE（clean_ready_224_1028
-# 47 集首帧逐关节中位，in-distribution 起点）。换任务/换数据集时用提取脚本
-# 重生成再贴进来（输出已按跨集中位+散布报告核过；配方与烘档同款可复算对照）：
-#   ~/miniforge3/envs/lerobot_cpu/bin/python \
-#     ~/holy/scripts/tools/warm_pose_from_dataset.py --dataset ~/datasets/<数据集>
-# 设置任一键只覆盖对应组，未列的键沿用烘档。生效核对=traj 启动打印
-# `[warm] 姿态覆盖 config/s1.toml [warm_pose]: [...]`。
-# [warm_pose]
-# right_arm = [-1.0699, 1.557, 0.5445, 1.9465, 0.6056, -0.4505, -0.55]
-# left_arm  = [1.1693, -1.5226, -0.7996, -2.1554, -0.2921, 0.2042, 0.1032]
-# torso     = 0.735          # 升降高度 m（非 rad）
-# head      = [0.0, 0.0]
-# grip_pct  = 100.0          # 0-100 状态维口径（warm 下发换算宽度米）
+[warm_pose]
+right_arm = [-1.300912, 1.663458, 0.610524, 2.578909, 0.120765, 0.663806, -0.012535]
+left_arm  = [1.300924, -1.663566, -0.610596, -2.578969, -0.120849, -0.663866, 0.012488]
+head = [0.0, -0.200196]
+torso = 0.341845
+grip_width_m = [0.05027, 0.006768]
