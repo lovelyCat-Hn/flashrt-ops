@@ -78,19 +78,24 @@ FACE = "s1"         # 机体脸（入口定，非调参旋钮）：s1=在役主�
                      # （引擎默认，S1 入口零回填）；G1 入口回填 "g1"
 G1JointGroup = None  # G1 专用：汇总区爪组枚举（G1 入口回填；s1 恒 None）
 
-_frame_seq = 0
 env_hits = 0                         # 包络护栏：连续越界块数（干净块清零）
 env_trunc = 0                        # 包络护栏：累计截断块数（汇总用）
 
 
 def _dump_frames(obs):
     """三路模型输入图落盘（letterbox224 后 RGB）。在推理 worker 里调，
-    done.set() 之后写=不推迟结果交接、不进 dur_ms；写失败静默（诊断用不阻塞）。"""
-    global _frame_seq
-    _frame_seq += 1
+    done.set() 之后写=不推迟结果交接、不进 dur_ms；写失败静默（诊断用不阻塞）。
+    每次推理一个时间戳子目录（YYYYMMDD_HHMMSS_mmm=推理时刻），内为各视图 png；
+    目录名字典序=时间序。"""
+    stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}"
+    sub = _frames_dir / stamp
+    try:
+        sub.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        return
     for k, im in obs.items():
         try:
-            cv2.imwrite(str(_frames_dir / f"{_frame_seq:04d}_{k}.png"),
+            cv2.imwrite(str(sub / f"{k}.png"),
                         cv2.cvtColor(im, cv2.COLOR_RGB2BGR))
         except Exception:
             pass

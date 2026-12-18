@@ -97,6 +97,10 @@ ap.add_argument("--subtask-every", type=int, default=30,
                      "仅 --subtask-goal 给定时生效")
 ap.add_argument("--exec", dest="do_exec", action="store_true",
                 help="真实连续驱动双臂（默认干跑只打印首块 5 拍目标；不进配置，仅 CLI）")
+ap.add_argument("--skip-warm", action="store_true",
+                help="跳过 --exec 就位 warm（人工/姿态工具已就位时用；漂移护栏"
+                     "基准=当前实际关节位。不影响跑完归位——归位目标同样走"
+                     "warm_pose，不想要归位另配 --no-tail-home）")
 ap.add_argument("--rounds", type=int, default=None,
                 help="换块次数（每块消费到水位即换，弃尾；config [loop].rounds）")
 ap.add_argument("--execute-actions-per-chunk", "--n-action-steps",
@@ -352,13 +356,15 @@ ap.add_argument("--dump-chunks", action="store_true",
                 help="每块推理落地时把原始 chunk（50,16）+BASE_ARM 落盘到 "
                      "logs/chunks_traj_<ts>/（供离线增量分析与回放台复喂；"
                      "包络截断前落盘=纯模型输出）")
-ap.add_argument("--dump-frames", action="store_true",
-                help="每次推理把三路 letterbox224 后的模型实际输入图落盘到 "
-                     "logs/frames_traj_<ts>/（seq_编号_视图名.png；编号即推理序，"
-                     "与日志块序一一对应，首块=0001）。排查黑帧/冻结/图像失配；"
-                     "写盘在推理后台线程、不占控制节拍。注意磁盘：~0.4MB/推理")
+ap.add_argument("--dump-frames", action="store_true", default=None,
+                help="每次推理把三路 letterbox224 后的模型实际输入图（处理图，"
+                     "非原图）落盘到 <目录>/<推理时刻>/：每次推理一个时间戳"
+                     "子目录（YYYYMMDD_HHMMSS_mmm），内为各视图 png。排查黑帧/"
+                     "冻结/图像失配；写盘在推理后台线程、不占控制节拍。注意"
+                     "磁盘：~0.4MB/推理。config 键 dump_frames 亦可开")
 ap.add_argument("--dump-frames-dir", default=None,
-                help="帧落盘目录（默认 logs/frames_traj_<ts>/，与日志同时间戳）")
+                help="帧落盘根目录（默认 logs/frames_traj_<ts>/，与日志同时间戳；"
+                     "config 键 dump_frames_dir 同义）")
 ap.add_argument("--cache-frames", type=int, default=None,
                 help="K/V 时序复用周期：1=每帧全量（默认，无损）；config [loop].cache_frames")
 ap.add_argument("--max-excursion", type=float, default=None,
@@ -489,20 +495,14 @@ if args.dump_chunks:
     _lp = pathlib.Path(_log_path)
     _dump_dir = _lp.with_name(_lp.stem.replace("loop_traj", "chunks_traj"))
     _dump_dir.mkdir(parents=True, exist_ok=True)
-# 帧落盘目录（--dump-frames）：同上约定；存的是 letterbox224 之后的图=模型看到的
+# 帧落盘目录（--dump-frames / config dump_frames）：_frames_dir 的解析须等
+# config/s1.toml 回填完（toml 可开/改目录），init 在下方「布尔档反关覆盖」块之后
 _frames_dir = None
-if args.dump_frames:
-    _lp = pathlib.Path(_log_path)
-    _frames_dir = pathlib.Path(
-        args.dump_frames_dir
-        or _lp.with_name(_lp.stem.replace("loop_traj", "frames_traj")))
-    _frames_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[loop-traj] 逐推理帧落盘 → {_frames_dir}")
 
 
 # ── 取图/块落盘件已收编 common/loop/traj_engine.py（步2b-2b，原文逐位一致；
-#    _frame_seq 计数器随迁引擎模块；_frames_dir/_dump_dir 目录仍在上方 init，
-#    经下方引擎回填块下发）──
+#    _dump_frames 每推理一时间戳子目录；_frames_dir 在 config 回填后 init，
+#    _dump_dir 目录仍在上方 init，经下方引擎回填块下发）──
 from common.loop.runtime import _Tee   # common 收编步2a（原文=旧内联版逐位一致）
 
 _log_fh = open(_log_path, "a", buffering=1, encoding="utf-8")
@@ -543,6 +543,8 @@ s1_config.apply(args, {
     "grip_effort": "grip_effort",
     "subtask_goal": "subtask_goal",
     "subtask_every": "subtask_every",
+    "dump_frames": "dump_frames",
+    "dump_frames_dir": "dump_frames_dir",
 }, path=args.config)
 if args.fps is None:
     args.fps = 30
@@ -601,6 +603,20 @@ for _b in ("skip_install", "grip_state_cmd", "nav_suspend", "head_crop"):
         setattr(args, _b, False)
     elif getattr(args, _b) is None:
         setattr(args, _b, False)
+# 帧落盘（--dump-frames / config dump_frames）：目录解析在 config 回填后
+if args.dump_frames is None:
+    args.dump_frames = False
+if args.dump_frames:
+    _lp = pathlib.Path(_log_path)
+    _frames_dir = pathlib.Path(
+        args.dump_frames_dir
+        or _lp.with_name(_lp.stem.replace("loop_traj", "frames_traj"))).expanduser()
+    if args.dump_frames_dir:
+        # 配置根目录多次运行共享 → 再加一层本次运行时间戳，各跑各的互不混淆
+        _frames_dir = _frames_dir / time.strftime("%Y%m%d_%H%M%S")
+    _frames_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[loop-traj] 逐推理帧落盘 → {_frames_dir}"
+          "（每次推理一个时间戳子目录）")
 if args.rtc_horizon > 0 and "rtc" not in pathlib.Path(str(args.ckpt)).name.lower():
     print("⚠ rtc_horizon>0 但 ckpt 名不含 rtc：前缀引导只对条件训练权重合法"
           "（未训练 ckpt 开引导=拉弯 chunk/伸歪，10-16 定罪案）；确认这是有意的")
@@ -1001,10 +1017,14 @@ if args.nav_suspend:
 
 # ── 就位/归位 warm 已收编 common/bodies/s1.py（步2b-2，s1_warm）──
 if args.do_exec:
-    input("\n⚠ --exec 就位 warm：臂+头 @0.15 rad/s 慢速 → torso @0.2 → 双爪"
-          "全开（目标 S1_HOME_POSE）。确认急停可及后回车开始…")
-    if not s1_warm(robot, "就位"):
-        raise SystemExit("warm 未 SUCCESS，终止（排查 SDK/急停/控制器状态）")
+    if args.skip_warm:
+        print("[warm] --skip-warm：跳过就位（人工已就位；起始位=当前实际关节位）")
+    else:
+        input("\n⚠ --exec 就位 warm：臂+头 @0.15 rad/s 慢速 → torso @0.2 → 双爪"
+              "（目标 S1_HOME_POSE，config/s1.toml [warm_pose] 可覆盖）。"
+              "确认急停可及后回车开始…")
+        if not s1_warm(robot, "就位"):
+            raise SystemExit("warm 未 SUCCESS，终止（排查 SDK/急停/控制器状态）")
 else:
     print("[warm] 干跑跳过就位（--exec 才动）")
 

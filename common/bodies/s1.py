@@ -29,8 +29,9 @@ _S1_INF = str(pathlib.Path(__file__).resolve().parents[2]
 if _S1_INF not in sys.path:
     sys.path.append(_S1_INF)   # 尾部追加勿遮蔽（holy/policies 前科 10-30）
 from policies.base import (   # noqa: E402  S1 机体常量（run_s1_loop 同源）
-    HEAD_JOINTS, LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, S1_HOME_POSE,
-    TORSO_JOINTS, gripper_pct_to_width_m, gripper_width_m_to_pct)
+    GRIP_WIDTH_MAX_M, GRIP_WIDTH_MIN_M, HEAD_JOINTS, LEFT_ARM_JOINTS,
+    RIGHT_ARM_JOINTS, S1_HOME_POSE, TORSO_JOINTS, gripper_pct_to_width_m,
+    gripper_width_m_to_pct)
 from common.bodies.vision import head_training_crop, letterbox224  # noqa: E402
 
 # ── 回填占位（入口 init 后赋值；先于此处任何函数调用）──
@@ -348,6 +349,19 @@ def send_grip_joint(robot, chunk_row, tfs_s, frame=None):
                                f" j{str(st).replace('ControlStatus.', '')}")
 
 
+def _warm_grip_widths() -> dict:
+    """warm 目标爪宽（m），按组名。config/s1.toml [warm_pose].grip_width_m=
+    [左宽 m, 右宽 m]（poses.yaml grippers 同序，双爪不对称时用）优先，钳
+    [wmin, wmax]；未配=双爪同宽（grip_pct 线性换算）。"""
+    lo, hi = GRIP_WIDTH_MIN_M, GRIP_WIDTH_MAX_M
+    gw = S1_HOME_POSE.get("grip_width_m")
+    if gw is not None:
+        return {"left_gripper": min(max(float(gw[0]), lo), hi),
+                "right_gripper": min(max(float(gw[1]), lo), hi)}
+    w = gripper_pct_to_width_m(S1_HOME_POSE["grip_pct"])
+    return {"left_gripper": w, "right_gripper": w}
+
+
 def s1_warm(robot, tag: str) -> bool:
     """就位/归位 warm（G1 g1_pose_warmup·send_warm 机制内嵌，2026-10-29 移植）。
 
@@ -356,7 +370,8 @@ def s1_warm(robot, tag: str) -> bool:
     双爪关节流一次全开。⚠ 严禁快照/链钳快移复位（10-29 run_s1_loop 版
     1.5 rad/s 链钳被用户判「一瞬间复位」，10× 超速；本函数=治愈版）。
     目标=S1_HOME_POSE（policies/base.py 烘档=clean_ready_224_1028 全 47 集
-    首帧逐关节中位，in-distribution 起点）。
+    首帧逐关节中位，in-distribution 起点；config/s1.toml [warm_pose] 入口
+    覆盖回填，爪宽支持 grip_width_m=[左,右] 米不对称）。
     """
     tgt = ([float(v) for v in S1_HOME_POSE["right_arm"]]
            + [float(v) for v in S1_HOME_POSE["left_arm"]]
@@ -374,15 +389,16 @@ def s1_warm(robot, tag: str) -> bool:
     print(f"[warm] {tag} torso @0.2 → {st}")
     if not str(st).startswith("ControlStatus.SUCCESS"):
         return False
-    _w = gripper_pct_to_width_m(S1_HOME_POSE["grip_pct"])
+    _widths = _warm_grip_widths()
     _cmds = []
     for _g in GRIP_NAMES:                # 双爪一包（关节流，速度帽/effort 生效）
         _c = JointCommand()
-        _c.position = float(_w)
+        _c.position = float(_widths[_g])
         _c.velocity = float(args.grip_speed)
         _c.effort = float(args.grip_effort)
         _cmds.append(_c)
     st = robot.set_joint_commands(_cmds, joint_groups=list(GRIP_NAMES),
                                   time_from_start_s=0.0)
-    print(f"[warm] {tag} 双爪全开 {_w * 1000:.0f} mm → {st}")
+    print(f"[warm] {tag} 双爪 左{_widths['left_gripper'] * 1000:.0f}/"
+          f"右{_widths['right_gripper'] * 1000:.0f} mm → {st}")
     return str(st).startswith("ControlStatus.SUCCESS")

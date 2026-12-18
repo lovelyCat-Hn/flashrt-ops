@@ -377,12 +377,13 @@ ap.add_argument("--dump-chunks", action="store_true",
                      "logs/chunks_traj_<ts>/（供离线增量分析与回放台复喂；"
                      "包络截断前落盘=纯模型输出）")
 ap.add_argument("--dump-frames", action="store_true",
-                help="每次推理把三路 letterbox224 后的模型实际输入图落盘到 "
-                     "logs/frames_traj_<ts>/（seq_编号_视图名.png；编号即推理序，"
-                     "与日志块序一一对应，首块=0001）。排查黑帧/冻结/图像失配；"
-                     "写盘在推理后台线程、不占控制节拍。注意磁盘：~0.4MB/推理")
+                help="每次推理把三路 letterbox224 后的模型实际输入图（处理图，"
+                     "非原图）落盘到 <目录>/<推理时刻>/：每次推理一个时间戳"
+                     "子目录（YYYYMMDD_HHMMSS_mmm），内为各视图 png。排查黑帧/"
+                     "冻结/图像失配；写盘在推理后台线程、不占控制节拍。注意"
+                     "磁盘：~0.4MB/推理")
 ap.add_argument("--dump-frames-dir", default=None,
-                help="帧落盘目录（默认 logs/frames_traj_<ts>/，与日志同时间戳）")
+                help="帧落盘根目录（默认 logs/frames_traj_<ts>/，与日志同时间戳）")
 ap.add_argument("--cache-frames", type=int, default=None,
                 help="K/V 时序复用周期：1=每帧全量（默认，无损）；config [loop].cache_frames")
 ap.add_argument("--max-excursion", type=float, default=None,
@@ -521,12 +522,13 @@ if args.dump_frames:
         args.dump_frames_dir
         or _lp.with_name(_lp.stem.replace("loop_traj", "frames_traj")))
     _frames_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[loop-traj] 逐推理帧落盘 → {_frames_dir}")
+    print(f"[loop-traj] 逐推理帧落盘 → {_frames_dir}"
+          "（每次推理一个时间戳子目录）")
 
 
 # ── 取图/块落盘件已收编 common/loop/traj_engine.py（步2b-2b，原文逐位一致；
-#    _frame_seq 计数器随迁引擎模块；_frames_dir/_dump_dir 目录仍在上方 init，
-#    经下方引擎回填块下发）──
+#    _dump_frames 每推理一时间戳子目录；_frames_dir/_dump_dir 目录仍在上方
+#    init，经下方引擎回填块下发）──
 from common.loop.runtime import _Tee   # common 收编步2a（原文=旧内联版逐位一致）
 
 _log_fh = open(_log_path, "a", buffering=1, encoding="utf-8")

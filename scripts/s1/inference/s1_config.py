@@ -57,6 +57,9 @@ BUILTIN = {
     "cache_frames": 1,        # 1=每帧全量（2 已判死，G1 9/30 实录）
     "max_excursion": 3.0,     # rad 漂移护栏（同 G1）
     "grip_enabled": True,     # S1 数据集带爪维，爪下发默认开（--no-grip 反关）
+    "dump_frames": False,     # 每推理落盘三路 letterbox224 模型输入图（诊断用；
+                              # 布局=每次推理一个时间戳子目录，~0.4MB/推理）
+    "dump_frames_dir": "",    # 帧落盘根目录；空=默认 <仓库>/logs/frames_traj_<启动ts>/
     "subtask_goal": "",       # System 2 自动子任务（fineart 专属，11-10 两环认
                               # 键）：可选项默认关（""=off，消费端全 truthiness
                               # 判断，不给 = 在役路径逐位不变）。traj mapping
@@ -82,8 +85,9 @@ _RENAMED_KEYS = {
 _KNOWN_EXTRA = {"policy", "subtask_every", "subtask_goal", "live_frames",
                 "warm_pose"}
 
-# [warm_pose] 合法组键（=policies/base.py S1_HOME_POSE 的键集）
-_WARM_POSE_KEYS = {"right_arm", "left_arm", "torso", "head", "grip_pct"}
+# [warm_pose] 合法组键（=policies/base.py S1_HOME_POSE 键集 + grip_width_m 扩展）
+_WARM_POSE_KEYS = {"right_arm", "left_arm", "torso", "head", "grip_pct",
+                   "grip_width_m"}
 
 
 def warm_pose(path=DEFAULT_PATH):
@@ -121,6 +125,15 @@ def warm_pose(path=DEFAULT_PATH):
         if not isinstance(g, (int, float)) or not 0 <= g <= 100:
             raise SystemExit(
                 f"[config] {p}.warm_pose.grip_pct 须 0-100 数值，实得 {g!r}")
+    if "grip_width_m" in wp:
+        g = wp["grip_width_m"]
+        if (not isinstance(g, list) or len(g) != 2
+                or not all(isinstance(x, (int, float)) and 0 <= x <= 1
+                           for x in g)):
+            raise SystemExit(
+                f"[config] {p}.warm_pose.grip_width_m 须 [左宽 m, 右宽 m] "
+                f"两元素 0-1 数值表（poses.yaml grippers 同序；双爪不对称时用，"
+                f"优先于 grip_pct），实得 {g!r}")
     return wp
 
 
