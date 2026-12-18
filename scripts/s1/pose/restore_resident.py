@@ -193,20 +193,26 @@ def do_restore(robot, motion, pose, args):
     th = None
     if not args.no_pre:
         if motion is None:
-            # 数采模式（无 service_motion_plan）：向心收拢走 kin_local 本地
-            # 数值 IK（12-11 对拍 PASS），行为与 WORKING 模式一致——张爪∥收拢
-            print("─ 数采模式：张爪 ∥ 向心收拢（本地运动学 kin_local）",
-                  flush=True)
-            th = threading.Thread(target=open_grippers,
-                                  args=(robot, args.open_width), daemon=True)
-            th.start()
-            rc = center_local(robot, args.center_target)
-            th.join(timeout=6.0)
-            if rc != 0:
-                print(f"✗ 本地向心收拢失败 rc={rc}（不执行复位，保持现状）",
-                      file=sys.stderr)
-                release_all(robot)
-                return rc
+            if args.open_release:
+                # 数采模式：跳过收拢，只松爪脱件（件应已放稳，松爪即脱手）
+                print("─ 数采模式：跳过收拢，只松爪脱件（件应已放稳）+ 复位",
+                      flush=True)
+                open_grippers(robot, args.open_width)
+            else:
+                # 数采模式（无 service_motion_plan）：向心收拢走 kin_local 本地
+                # 数值 IK（12-11 对拍 PASS），行为与 WORKING 模式一致——张爪∥收拢
+                print("─ 数采模式：张爪 ∥ 向心收拢（本地运动学 kin_local）",
+                      flush=True)
+                th = threading.Thread(target=open_grippers,
+                                      args=(robot, args.open_width), daemon=True)
+                th.start()
+                rc = center_local(robot, args.center_target)
+                if rc != 0:
+                    print(f"✗ 本地向心收拢失败 rc={rc}（不执行复位，保持现状）",
+                          file=sys.stderr)
+                    release_all(robot)
+                    return rc
+                th.join(timeout=6.0)
         else:
             # 预①张爪与预②向心收拢并行（爪线程独立组接口，臂收拢走主线程）
             print("─ 预复位：张爪 ∥ 向心收拢（并行）", flush=True)
@@ -262,9 +268,8 @@ def main():
     ap.add_argument("--no-pre", action="store_true",
                     help="跳过张爪+向心收拢（手上无件时）")
     ap.add_argument("--open-release", action="store_true",
-                    help="数采模式（motion 不可用）专用：件已用摇操放稳后，"
-                         "松爪脱件+复位（跳过向心收拢；不带此旗标时 motion "
-                         "不可用=拒绝执行防误触）")
+                    help="数采模式：跳过向心收拢，只松爪脱件+复位"
+                         "（件须已用摇操放稳，松爪即脱手）")
     ap.add_argument("--once", action="store_true", help="复位一次后退出（测试用）")
     args = ap.parse_args()
     args.open_width = 0.007 + max(0.0, min(100.0, args.open_pct)) / 100.0 * 0.103
