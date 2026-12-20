@@ -575,7 +575,9 @@ def run(robot, motion, *, angle=None, probe=False, inspect=False, grip=None,
             f"{'R' if j < 7 else 'L'} j{j % 7 + 1} {jmax[j]*1000:.1f}mrad"
             f"@i={int(np.argmax(e[:, j]))}" for j in order))
     time.sleep(0.5)
-    fin = analyze(motion)
+    # 终检口径=根计算口径：都带安装角补偿——12-18 实证裸法兰量出的
+    # 「倾角」恰好=δ=20.5°（件已竖直却被判超差 rc=5 停链）
+    fin = analyze(motion, grip_mount_deg=grip_mount)
     dspan = (fin["span0"] - span0) * 1000
     print(f"\n完成。终态：平面倾角 {fin['tilt']:.1f}°（目标竖直=0）  "
           f"span 漂移 {dspan:+.2f}mm  双爪轴夹角 {fin['dev']:.1f}°")

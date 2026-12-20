@@ -187,7 +187,11 @@ def plan(motion, cur, dist, tcp_speed, common_dir, move_vec=None, center=False,
             else:
                 tgt[0:3] = cur[c][0:3] - dirs[c] * s    # 默认回撤：pull_dir 指向料架，取负=退出
             if c not in q_prev:
-                q, err = ik_with_retry(motion, c, tgt, None)
+                # q0 提供 row-1 种子（无缝续接场景锚分支；seed=None 走求解器
+                # 内置种子会随机翻支），lock_j6 路径已预填 q_prev 不经此
+                seed = (np.array(q0[c], dtype=float)
+                        if q0 is not None and c in q0 else None)
+                q, err = ik_with_retry(motion, c, tgt, seed)
                 if q is None:
                     raise RuntimeError(f"{c}@s={s:.3f} {err}")
                 sols = [q]
@@ -456,13 +460,15 @@ def probe_range(robot, motion, *, move_dir=None, own_dir=False, own_frame=False,
 
 
 def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
-        move_dir=None, own_frame=False, to_pose=None, grip=None,
+        move_dir=None, own_frame=False, to_pose=None, to_x=None, grip=None,
         center_target=None, normal_axis="x", lock_j6=False, grip_mount=0.0,
         slope_assumed=None, azim_assumed=None, lim_margin=None,
         yes=False, dry_run=False, settle=True):
     """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
     to_pose=poses.yaml 档位名：距离自动算——档位关节 FK 出目标 x 平面，回撤到
     两末端所在 x 与目标平面重合（pose_prep 后的标准收尾，12-02 用户定案）。
+    to_x=base 系绝对 x 平面 m：同 to_pose 机制但目标直接给数（配 --dir back
+    =「退到身前固定位置」，与起点无关，12-18 用户提）。
     grip=(width, speed, effort) 时运动全程双爪挤压防滑。
     lock_j6=True：定自由度模式，双臂 j6 钉死当前值求解（贴限位姿态防漂移）。
     grip_mount：新爪安装角 deg（绕法兰 y 的物理前向偏转，12-10 实测 20.5）——
@@ -596,35 +602,57 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
                     return 3
 
         sx = None
-        if to_pose is not None:
+        if to_x is not None and to_pose is not None:
+            print("✗ --to 与 --to-x 互斥", file=sys.stderr)
+            return 3
+        if to_x is not None or to_pose is not None:
             if dist is not None:
-                print("✗ --to 与 --distance 互斥", file=sys.stderr)
+                print("✗ --to/--to-x 与 --distance 互斥", file=sys.stderr)
                 return 3
             if center:
-                print("✗ --to 与 --dir center 不兼容", file=sys.stderr)
+                print("✗ --to/--to-x 与 --dir center 不兼容", file=sys.stderr)
                 return 3
-            lib = yaml.safe_load((Path(__file__).resolve().parent / "poses.yaml")
-                                 .read_text(encoding="utf-8")).get("poses", {})
-            pose = lib.get(to_pose)
-            if not pose or not all(c in pose for c in CHAINS):
-                print(f"✗ 档位 {to_pose} 不存在或缺双臂关节", file=sys.stderr)
-                return 3
+            if to_x is not None:
+                sx = {"right_arm": to_x, "left_arm": to_x}
+            else:
+                doc = yaml.safe_load(
+                    (Path(__file__).resolve().parent / "poses.yaml")
+                    .read_text(encoding="utf-8"))
+                pose = (doc.get("poses") or {}).get(to_pose)
+                marker = (doc.get("markers") or {}).get(to_pose)
+                if pose and all(c in pose for c in CHAINS):
+                    sx = {}
+                    for c in CHAINS:
+                        st2, fk = motion.forward_kinematics(
+                            f"{c}_end_effector_mount_link", "base_link",
+                            {c: [float(v) for v in pose[c]]})
+                        if st2 != gm.MotionStatus.SUCCESS:
+                            print(f"✗ 档位 {to_pose} FK 失败 {c}",
+                                  file=sys.stderr)
+                            return 3
+                        sx[c] = float(np.array(fk, dtype=float)[0])
+                elif isinstance(marker, (int, float)):
+                    # markers 标记：数值=base 系绝对 x 平面 m（如 tuck_front_x）
+                    sx = {"right_arm": float(marker),
+                          "left_arm": float(marker)}
+                else:
+                    print(f"✗ 档位/标记 {to_pose} 不存在（poses 需双臂关节，"
+                          "markers 需数值）", file=sys.stderr)
+                    return 3
             if abs(float(np.mean([dirs[c][0] for c in CHAINS]))) < 0.5:
                 print("✗ 运动方向 x 分量过小，按 x 平面定位无意义", file=sys.stderr)
                 return 3
-            sx = {}
-            for c in CHAINS:
-                st2, fk = motion.forward_kinematics(
-                    f"{c}_end_effector_mount_link", "base_link",
-                    {c: [float(v) for v in pose[c]]})
-                if st2 != gm.MotionStatus.SUCCESS:
-                    print(f"✗ 档位 {to_pose} FK 失败 {c}", file=sys.stderr)
-                    return 3
-                sx[c] = float(np.array(fk, dtype=float)[0])
-            need = {c: (cur[c][0] - sx[c]) / dirs[c][0] for c in CHAINS}
+            # 距离折算按 plan() 的符号约定：move_vec 模式 tgt=cur+vec*s，
+            # 默认回撤模式 tgt=cur−dirs*s（dirs=pull 朝向=指向料架）
+            if move_vec is not None:
+                need = {c: (sx[c] - cur[c][0]) / dirs[c][0] for c in CHAINS}
+            else:
+                need = {c: (cur[c][0] - sx[c]) / dirs[c][0] for c in CHAINS}
             dist = float(np.mean(list(need.values())))
             spread = abs(need["right_arm"] - need["left_arm"])
-            print(f"目标平面 x（档位 {to_pose}）：右 {sx['right_arm']:+.4f} / "
+            plane = f"--to-x {to_x:+.4f}" if to_x is not None \
+                else f"档位/标记 {to_pose}"
+            print(f"目标平面 x（{plane}）：右 {sx['right_arm']:+.4f} / "
                   f"左 {sx['left_arm']:+.4f}  当前 x：右 {cur['right_arm'][0]:+.4f} / "
                   f"左 {cur['left_arm'][0]:+.4f}")
             print(f"→ 计算回撤 {dist*1000:.1f} mm（两臂所需差 {spread*1000:.1f} mm，"
@@ -660,7 +688,9 @@ def run(robot, motion, *, distance=None, tcp_speed=TCP_SPEED, own_dir=False,
             mode = (f"--dir {move_dir}" + ("（随件朝向）" if own_frame else "")
                     if move_vec is not None else
                     ("公共方向(爪距不变)" if not own_dir else "各自朝向"))
-        if to_pose is not None:
+        if to_x is not None:
+            mode += f" → x={to_x:+.3f} 平面"
+        elif to_pose is not None:
             mode += f" → {to_pose} 平面"
         mv = dirs["right_arm"]
         mv_txt = (f"[{mv[0]:+.3f}, {mv[1]:+.3f}, {mv[2]:+.3f}]" if normal
@@ -723,8 +753,12 @@ def main():
     ap.add_argument("--distance", type=float, default=None,
                     help="总回撤距离 m（默认 0.10；与 --to 互斥）")
     ap.add_argument("--to", default=None, metavar="POSE",
-                    help="回撤到 poses.yaml 档位的 x 平面（推荐 retract_front）——"
-                         "距离自动计算，pose_prep 后的标准收尾")
+                    help="回撤到 poses.yaml 档位 FK 的 x 平面（推荐 retract_front），"
+                         "或 markers 数值标记的绝对 x 平面（如 tuck_front_x）——"
+                         "距离自动计算")
+    ap.add_argument("--to-x", type=float, default=None, metavar="X_M",
+                    help="回撤到 base 系绝对 x 平面 m（配 --dir back=退到身前"
+                         "固定位置，与起点无关；与 --to/--distance 互斥）")
     ap.add_argument("--tcp-speed", type=float, default=TCP_SPEED, help=f"末端进给 m/s（默认 {TCP_SPEED}）")
     ap.add_argument("--own-dir", action="store_true",
                     help="各臂沿自身朝向退（默认=公共方向刚体平移，爪间距严格不变）")
@@ -789,8 +823,8 @@ def main():
         if not motion.init():
             print("✗ motion init 失败（service_motion_plan 没跑？）"); return 2
         if args.probe_range:
-            if args.to:
-                print("✗ --probe-range 与 --to 不兼容", file=sys.stderr)
+            if args.to or args.to_x is not None:
+                print("✗ --probe-range 与 --to/--to-x 不兼容", file=sys.stderr)
                 return 3
             return probe_range(robot, motion, move_dir=args.dir,
                                own_dir=args.own_dir, own_frame=args.own_frame,
@@ -801,7 +835,8 @@ def main():
                    center_target=args.center_target, normal_axis=args.normal_axis,
                    lock_j6=args.lock_j6, grip_mount=args.grip_mount,
                    slope_assumed=args.slope_assumed, azim_assumed=args.azim_assumed,
-                   to_pose=args.to, grip=grip, yes=args.yes, dry_run=args.dry_run)
+                   to_pose=args.to, to_x=args.to_x,
+                   grip=grip, yes=args.yes, dry_run=args.dry_run)
     finally:
         robot.request_shutdown()
         robot.wait_for_shutdown()

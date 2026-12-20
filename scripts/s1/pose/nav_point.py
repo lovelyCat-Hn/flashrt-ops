@@ -26,6 +26,9 @@ aphropm::PNSInterface；SDK navigate_to_goal_v2 / check_path_reachability
   --dry-run        只做可达性查询，不下发运动
   --timeout S      单次任务超时，默认 120 s
   --ignore-map     点位录制时的地图与当前地图不一致也强制执行
+  --relocal X Y YAW_DEG
+                   进场先发初始位姿重锁（挪机/抬动后定位锁必断；已有锁则跳过；
+                   估计值不必精确，激光匹配容错大）——record 与 go 通用
 
 用法:
   cd ~/holy/scripts/s1/pose
@@ -150,7 +153,30 @@ def sdk():
     return m
 
 
-def bring_up(need_ctrl):
+def do_relocal(est, timeout=20.0):
+    """发初始位姿估计并轮询定位锁（挪机/抬动后锁必断；s1_base_move --relocal 同款）。"""
+    x, y, yaw_deg = est
+    p7 = [x, y, 0.0] + quat_from_yaw(math.radians(yaw_deg))
+    print("[reloc] 发初始位姿 x=%+.2f y=%+.2f yaw=%+.1f°，轮询定位锁…" % (x, y, yaw_deg))
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            nav.relocalize(p7)
+        except Exception as e:
+            print("[reloc] relocalize 异常（重试）：%s" % e)
+        time.sleep(0.5)
+        try:
+            if nav.is_localized():
+                print("[reloc] 锁上（%.1fs）  %s"
+                      % (time.time() - t0, pose_str(nav.get_current_pose())))
+                return True
+        except Exception:
+            pass
+    print("[reloc] 未锁上（%.0fs）——核对估计值，或手动 s1_base_move.py --relocal" % timeout)
+    return False
+
+
+def bring_up(need_ctrl, relocal_est=None):
     """初始化 SDK 并等待定位。need_ctrl=True 时按官方顺序切 POSE 控制器。
 
     会话复用（s1_nav_worker 常驻模式，2026-11-12）：robot/nav 已在时跳过
@@ -177,6 +203,22 @@ def bring_up(need_ctrl):
         if st != m.ControlStatus.SUCCESS:
             print("[ctrl] 控制器切换失败，中止")
             return None, 5
+
+    if relocal_est is not None:
+        try:
+            locked_now = bool(nav.is_localized())
+        except Exception:
+            locked_now = False
+        if not locked_now:
+            # s1_base_move 同款前置（缺这步 relocalize 不收敛——重定位要吃
+            # 底盘控制器的里程计流，record 路径原本不启动控制器）：
+            # start_controller 窄域名会 INVALID_INPUT（G1 案），必须 'all'
+            st_all = robot.start_controller("all")
+            print("[reloc] start_controller('all') →", st_all)
+            st_sw = robot.switch_controller(m.S1ControllerName.SWERVE_CHASSIS_POSE_CTRL)
+            print("[reloc] switch_controller(SWERVE_CHASSIS_POSE_CTRL) →", st_sw)
+            if not do_relocal(relocal_est):
+                return None, 2
 
     ok = False
     for _ in range(20):
@@ -251,7 +293,7 @@ def do_record(opts, label):
                  float(old.get("yaw_deg", 0.0))))
         return 6
 
-    m, rc = bring_up(need_ctrl=False)
+    m, rc = bring_up(need_ctrl=False, relocal_est=opts["relocal"])
     if m is None:
         return rc
 
@@ -308,7 +350,7 @@ def do_go(opts, label):
           % (label, gx, gy, math.degrees(gyaw),
              ("  备注：" + pt["note"]) if pt.get("note") else ""))
 
-    m, rc = bring_up(need_ctrl=True)
+    m, rc = bring_up(need_ctrl=True, relocal_est=opts["relocal"])
     if m is None:
         return rc
 
@@ -416,12 +458,104 @@ def do_go(opts, label):
     return 0 if arrived else 4
 
 
+def do_creep(opts, label):
+    """速度直控蠕进到点位（navigate_with_velocity 闭环）。
+
+    用途：整机身碰撞检查把手臂/held 件当障碍（臂前伸+料台近距，12-18
+    实证 x≈0.53 顶死）时，go/navigate_to_goal 家族无可绕过——运行期
+    check_collision 在导航服务侧（sdk_navi_config.json），--no-col 只关
+    目标层。creep 绕开规划器：速度直控+逐调用关碰撞检查，贴点蠕进。
+    ⚠ 只在肉眼确认路径无实物障碍时用（关闭的正是模型-点云碰撞检查）。
+    """
+    db = load_db(opts["file"])
+    if db is None:
+        return 7
+    pt = db["points"].get(label)
+    if pt is None:
+        print("[creep] 标签不存在：%s（可用 list 查看已录点位）" % label)
+        return 6
+    cur = current_map()
+    diff = map_mismatch(pt.get("map") or {}, cur)
+    if diff and not opts["ignore_map"]:
+        print("[map] 点位录制地图与当前不一致（%s），确认无碍加 --ignore-map" % diff)
+        return 8
+    gx, gy = float(pt["x"]), float(pt["y"])
+
+    m, rc = bring_up(need_ctrl=True, relocal_est=opts["relocal"])
+    if m is None:
+        return rc
+
+    p0 = nav.get_current_pose()
+    print("[pose] 起点 " + pose_str(p0))
+    resid = math.hypot(gx - float(p0[0]), gy - float(p0[1]))
+    spd = min(0.08, float(opts["speed"]))          # 蠕进限速 ≤8cm/s
+    tol = 0.05
+    timeout = min(float(opts["timeout"]), 90.0)
+    print("[point] 目标 %s x=%+.3f y=%+.3f  残差 %.3f m → 蠕进 @≤%.0fmm/s"
+          "  判据 ≤%.0fmm  超时 %.0fs" % (label, gx, gy, resid, spd * 1000,
+                                          tol * 1000, timeout))
+    if opts["dry"]:
+        print("[dry-run] 不下发运动")
+        return 0
+    if resid <= tol:
+        print("[creep] 已在点位（残差 ≤%.0fmm），无需蠕进" % (tol * 1000))
+        return 0
+    input("⚠ creep 绕过整机碰撞检查（速度直控）。确认路径肉眼无阻后回车…")
+
+    t0 = time.time()
+    best, stall = resid, 0.0
+    last_print = 0.0
+    try:
+        while time.time() - t0 < timeout:
+            time.sleep(0.5)
+            try:
+                p = nav.get_current_pose()
+            except Exception:
+                continue
+            px, py = float(p[0]), float(p[1])
+            resid = math.hypot(gx - px, gy - py)
+            el = time.time() - t0
+            if resid <= tol:
+                print("[creep] 到位（%.1fs，残差 %.3f m）" % (el, resid))
+                return 0
+            if resid > best - 0.004:
+                stall += 0.5
+                if stall >= 3.0:
+                    print("[creep] 3s 无进展（残差 %.3f m）——前方疑似真实"
+                          "障碍或保护性停止，停发不硬顶" % resid)
+                    return 4
+            else:
+                best, stall = resid, 0.0
+            if el - last_print >= 1.0:
+                last_print = el
+                print("  [%5.1fs] 剩 %.3f m  %s" % (el, resid, pose_str(p)),
+                      flush=True)
+            # 速度：方向*速率，接近点位线性减速（0.3m 内减半程）
+            v = spd * min(1.0, resid / 0.3)
+            dx, dy = (gx - px) / resid, (gy - py) / resid
+            yaw = yaw_of(p)
+            vx = math.cos(yaw) * dx * v + math.sin(yaw) * dy * v
+            vy = -math.sin(yaw) * dx * v + math.cos(yaw) * dy * v
+            nav.navigate_with_velocity(vx, vy, 0.0, duration_s=0.6,
+                                       enable_collision_check=False)
+        print("[creep] 超时（%.0fs），残差 %.3f m" % (timeout, resid))
+        return 4
+    except KeyboardInterrupt:
+        print("\n[creep] 中断，立即停发")
+        return 130
+    finally:
+        try:
+            nav.stop_navigation()
+        except Exception:
+            pass
+
+
 # ---------------------------------------------------------------- 入口
 
 def parse(argv):
     opts = {"file": DEFAULT_FILE, "note": "", "force": False, "speed": 0.2,
             "omni": False, "dry": False, "timeout": 120.0, "ignore_map": False,
-            "no_col": False}
+            "no_col": False, "relocal": None}
     pos = []
     i = 0
     while i < len(argv):
@@ -447,6 +581,8 @@ def parse(argv):
             # 0.42m < chassis_radius 0.591m，碰撞检查开着永远进不去；
             # 现场确认无实物后临时用，用完恢复默认）
             opts["no_col"] = True; i += 1
+        elif a == "--relocal":
+            opts["relocal"] = [float(v) for v in argv[i + 1:i + 4]]; i += 4
         elif a in ("-h", "--help"):
             print(__doc__)
             sys.exit(0)
@@ -478,7 +614,12 @@ def main():
             print("[go] 缺少标签，用法：go LABEL [--speed V] [--omni] [--dry-run]")
             return 2
         return do_go(opts, pos[1])
-    print("[cmd] 未知子命令：%s（可用 record / go / list / rm）" % cmd)
+    if cmd == "creep":
+        if len(pos) < 2:
+            print("[creep] 缺少标签，用法：creep LABEL [--speed V] [--dry-run]")
+            return 2
+        return do_creep(opts, pos[1])
+    print("[cmd] 未知子命令：%s（可用 record / go / creep / list / rm）" % cmd)
     return 2
 
 

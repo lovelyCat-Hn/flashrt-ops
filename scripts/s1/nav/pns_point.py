@@ -17,6 +17,9 @@
   --dry-run        只做可达性查询，不下发运动
   --timeout S      单次任务超时，默认 120 s
   --ignore-map     点位录制时的地图与当前地图不一致也强制执行
+  --relocal X Y YAW_DEG
+                   进场先发初始位姿重锁（挪机/抬动后定位锁必断；已有锁则跳过；
+                   估计值不必精确，激光匹配容错大）——record 与 go 通用
 
 用法:
   cd ~/holy/scripts/s1/nav
@@ -141,7 +144,30 @@ def sdk():
     return m
 
 
-def bring_up(need_ctrl):
+def do_relocal(est, timeout=20.0):
+    """发初始位姿估计并轮询定位锁（挪机/抬动后锁必断；s1_base_move --relocal 同款）。"""
+    x, y, yaw_deg = est
+    p7 = [x, y, 0.0] + quat_from_yaw(math.radians(yaw_deg))
+    print("[reloc] 发初始位姿 x=%+.2f y=%+.2f yaw=%+.1f°，轮询定位锁…" % (x, y, yaw_deg))
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            nav.relocalize(p7)
+        except Exception as e:
+            print("[reloc] relocalize 异常（重试）：%s" % e)
+        time.sleep(0.5)
+        try:
+            if nav.is_localized():
+                print("[reloc] 锁上（%.1fs）  %s"
+                      % (time.time() - t0, pose_str(nav.get_current_pose())))
+                return True
+        except Exception:
+            pass
+    print("[reloc] 未锁上（%.0fs）——核对估计值，或手动 s1_base_move.py --relocal" % timeout)
+    return False
+
+
+def bring_up(need_ctrl, relocal_est=None):
     """初始化 SDK 并等待定位。need_ctrl=True 时按官方顺序切 POSE 控制器。
 
     会话复用（s1_nav_worker 常驻模式，2026-11-12）：robot/nav 已在时跳过
@@ -168,6 +194,22 @@ def bring_up(need_ctrl):
         if st != m.ControlStatus.SUCCESS:
             print("[ctrl] 控制器切换失败，中止")
             return None, 5
+
+    if relocal_est is not None:
+        try:
+            locked_now = bool(nav.is_localized())
+        except Exception:
+            locked_now = False
+        if not locked_now:
+            # s1_base_move 同款前置（缺这步 relocalize 不收敛——重定位要吃
+            # 底盘控制器的里程计流，record 路径原本不启动控制器）：
+            # start_controller 窄域名会 INVALID_INPUT（G1 案），必须 'all'
+            st_all = robot.start_controller("all")
+            print("[reloc] start_controller('all') →", st_all)
+            st_sw = robot.switch_controller(m.S1ControllerName.SWERVE_CHASSIS_POSE_CTRL)
+            print("[reloc] switch_controller(SWERVE_CHASSIS_POSE_CTRL) →", st_sw)
+            if not do_relocal(relocal_est):
+                return None, 2
 
     ok = False
     for _ in range(20):
@@ -242,7 +284,7 @@ def do_record(opts, label):
                  float(old.get("yaw_deg", 0.0))))
         return 6
 
-    m, rc = bring_up(need_ctrl=False)
+    m, rc = bring_up(need_ctrl=False, relocal_est=opts["relocal"])
     if m is None:
         return rc
 
@@ -299,7 +341,7 @@ def do_go(opts, label):
           % (label, gx, gy, math.degrees(gyaw),
              ("  备注：" + pt["note"]) if pt.get("note") else ""))
 
-    m, rc = bring_up(need_ctrl=True)
+    m, rc = bring_up(need_ctrl=True, relocal_est=opts["relocal"])
     if m is None:
         return rc
 
@@ -408,7 +450,8 @@ def do_go(opts, label):
 
 def parse(argv):
     opts = {"file": DEFAULT_FILE, "note": "", "force": False, "speed": 0.2,
-            "omni": False, "dry": False, "timeout": 120.0, "ignore_map": False}
+            "omni": False, "dry": False, "timeout": 120.0, "ignore_map": False,
+            "relocal": None}
     pos = []
     i = 0
     while i < len(argv):
@@ -429,6 +472,8 @@ def parse(argv):
             opts["timeout"] = float(argv[i + 1]); i += 2
         elif a == "--ignore-map":
             opts["ignore_map"] = True; i += 1
+        elif a == "--relocal":
+            opts["relocal"] = [float(v) for v in argv[i + 1:i + 4]]; i += 4
         elif a in ("-h", "--help"):
             print(__doc__)
             sys.exit(0)

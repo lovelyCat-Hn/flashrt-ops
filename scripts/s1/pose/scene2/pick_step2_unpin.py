@@ -36,12 +36,16 @@ if True:
         raise SystemExit(f"依赖缺失（galbot_sdk 或 ../pose 工具）：{e}")
 
 STAGES = [("pick_step2 · 拔销拉拔（沿斜面法线）", retract_arms_sync.run)]
+FALLBACK_DISTANCE = 0.07   # 拔销行程下限 m（12-18 用户定案：越接近全行程越好，7cm 是底线）
+DESC_STEP = 0.005          # 降程试探步距 m（5mm；失败试探零运动零代价）
 
 
 def main():
     ap = argparse.ArgumentParser(description="场景2步骤2：拔销拉拔（单会话编排封装）")
-    ap.add_argument("--distance", type=float, default=0.05,
-                    help="拔销行程 m（正数，脚本内部转负=沿 −n̂ 撤离；默认 50mm）")
+    ap.add_argument("--distance", type=float, default=0.10,
+                    help="拔销行程 m（正数，脚本内部转负=沿 −n̂ 撤离；默认 100mm。"
+                         "规划无解时按 " f"{DESC_STEP*1000:.0f}mm 步距降程重试，"
+                         f"下限 {FALLBACK_DISTANCE*1000:.0f}mm——越接近全行程越好）")
     ap.add_argument("--tcp-speed", type=float, default=0.05,
                     help="末端进给 m/s（默认 0.05）")
     ap.add_argument("--grip-pct", type=float, default=1.0,
@@ -52,7 +56,11 @@ def main():
                     help="新爪安装角 deg（12-10 实测 20.5；0=旧爪行为）")
     ap.add_argument("--slope-deg", type=float, default=27.0,
                     help="回退法线的坡度假设 deg（默认 27：仰角 90−27=63°，"
-                         "防件底蹭承重台；方位角沿用现测；0/负=用现测爪朝向）")
+                         "防件底蹭承重台；0/负=用现测爪朝向仰角）")
+    ap.add_argument("--azim-deg", type=float, default=0.0,
+                    help="拔销方位角假设 deg（默认 0=料台正对底盘 +x。12-18 定案："
+                         "三角料台几何固定，拔销方向完全由料台定、与爪姿态解耦——"
+                         "旧版沿用现测方位，未对齐时偏 ~5° 会刮件底）")
     ap.add_argument("--dry-run", action="store_true", help="只规划打印，不运动")
     ap.add_argument("--yes", action="store_true", help="跳过回车确认")
     args = ap.parse_args()
@@ -80,14 +88,34 @@ def main():
         if not motion.init():
             print("✗ motion init 失败（service_motion_plan 没跑？）")
             return 2
+        # 行程自适应（12-18 修订）：全行程规划无解（IK/限位墙）→ 按 5mm 步距
+        # 降程重试，下限 7cm——越接近全行程越好。失败的试探零运动零代价；
+        # 首个可规划的行程即执行（规划与下发在同一调用内，无法「试完再挑」）。
+        # 仅规划失败(rc=1)降程；下发中断(rc=4)臂已半程，不重试
+        plan_tries = [args.distance]
+        if args.distance > FALLBACK_DISTANCE:
+            dd = round((args.distance - DESC_STEP) * 1000) / 1000.0
+            while dd >= FALLBACK_DISTANCE - 1e-9:
+                plan_tries.append(dd)
+                dd = round((dd - DESC_STEP) * 1000) / 1000.0
+        rc = 0
         for title, fn in STAGES:
             print(f"\n{'=' * 52}\n== {title}\n{'=' * 52}", flush=True)
-            rc = fn(robot, motion, move_dir="normal",
-                    distance=-args.distance,          # run() 内部：负=沿 −n̂
-                    tcp_speed=args.tcp_speed, grip=grip,
-                    grip_mount=args.grip_mount,
-                    slope_assumed=(args.slope_deg if args.slope_deg > 0 else None),
-                    yes=True, dry_run=args.dry_run, settle=False)
+            for k, d in enumerate(plan_tries):
+                if k:
+                    print(f"\n⚠ {plan_tries[k - 1] * 1000:.0f}mm 行程规划无解"
+                          f"（IK/限位墙），降程 {d * 1000:.0f}mm 重试"
+                          f"（下限 {FALLBACK_DISTANCE * 1000:.0f}mm）",
+                          flush=True)
+                rc = fn(robot, motion, move_dir="normal",
+                        distance=-d,                  # run() 内部：负=沿 −n̂
+                        tcp_speed=args.tcp_speed, grip=grip,
+                        grip_mount=args.grip_mount,
+                        slope_assumed=(args.slope_deg if args.slope_deg > 0 else None),
+                        azim_assumed=args.azim_deg,
+                        yes=True, dry_run=args.dry_run, settle=False)
+                if rc != 1:                           # 成功或非规划类失败都止步
+                    break
             if rc != 0:
                 print(f"\n✗ 阶段失败（rc={rc}）：{title}，停链不继续",
                       file=sys.stderr)

@@ -38,6 +38,10 @@ from pathlib import Path
 import numpy as np
 import yaml
 
+for _p in ("/data/galbot/lib", "/userdata/update/manual_update/lib"):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
 try:
     from galbot_sdk.s1 import GalbotRobot
 except ImportError:
@@ -174,6 +178,46 @@ def restore_arms_stream(pose, group_plan, speed=0.5, dry_run=False, yes=False,
             robot.destroy()
 
 
+def mirror_grip_send(robot, fix_g, mov_g, width):
+    """爪宽镜像下发：动爪单组接口到基准爪宽度（20Hz 保持 1s 确保到位）。"""
+    try:
+        from galbot_sdk.s1 import JointCommand
+    except ImportError:
+        print("缺 JointCommand", file=sys.stderr)
+        return 1
+    ctrl = mov_g + "_ctrl"
+    st_a = robot.acquire_controller(ctrl)
+    st_s = robot.start_controller(ctrl.replace("_ctrl", ""))
+    print(f"[ctrl] {ctrl}: acquire={st_a} start={st_s}")
+    if st_s is not None and getattr(st_s, "value", 0) != 0:
+        print("✗ 爪控制器 start 失败", file=sys.stderr)
+        return 6
+    c = JointCommand()
+    c.position, c.velocity, c.effort = float(width), 0.05, 30.0
+    nxt = time.perf_counter()
+    t_end = time.perf_counter() + 1.0
+    while True:
+        st = robot.set_joint_commands([c], joint_groups=[mov_g],
+                                      time_from_start_s=round(0.05, 6))
+        if st is not None and getattr(st, "value", 0) != 0:
+            print(f"✗ 爪下发失败：{st}", file=sys.stderr)
+            return 4
+        if time.perf_counter() >= t_end:
+            break
+        nxt += 0.05
+        slp = nxt - time.perf_counter()
+        if slp > 0:
+            time.sleep(slp)
+        else:
+            nxt = time.perf_counter()
+    time.sleep(0.3)
+    fin = float(robot.get_gripper_state(mov_g).width)
+    d = abs(fin - width) * 1000
+    print(f"爪宽镜像完成：{mov_g} → {fin * 1000:.1f}mm（目标 {width * 1000:.1f}mm，"
+          f"差 {d:.1f}mm）" + (" ✓" if d <= 2.0 else " ⚠ 未到位"))
+    return 0 if d <= 2.0 else 5
+
+
 HEAD_JOINTS = ("head_joint1", "head_joint2")
 GRIP_ORDER = ("left_gripper", "right_gripper")
 
@@ -280,6 +324,8 @@ def main():
     p.add_argument("--to", choices=["left", "right"], default="left",
                    help="被镜像的臂（默认 left=左臂对齐到右臂的镜像位，右臂保持不动）")
     p.add_argument("--speed", type=float, default=0.3, help="关节速度 rad/s（默认 0.3）")
+    p.add_argument("--keep-grip", action="store_true",
+                   help="不镜像爪宽（默认=臂到位后把基准爪宽度同步到动爪）")
     p.add_argument("--dry-run", action="store_true", help="只打印方案，不运动")
     p.add_argument("--yes", action="store_true", help="跳过回车确认")
 
@@ -349,11 +395,32 @@ def main():
             print(f"镜像：{moving} ← −({fixed} 当前值)")
             print(f"  {fixed:9s} [{' '.join(f'{v:+.4f}' for v in src)}]（保持不动）")
             print(f"  {moving:9s} 目标 [{' '.join(f'{v:+.4f}' for v in tgt)}]")
+            # 爪宽镜像（12-18）：动爪 ← 基准爪当前宽度，臂到位后下发；
+            # --keep-grip 跳过。空手工具语义下无件开合无害（effort 封顶）
+            grip_job = None
+            if not args.keep_grip:
+                fix_g = ("left" if fixed == "left_arm" else "right") + "_gripper"
+                mov_g = ("left" if moving == "left_arm" else "right") + "_gripper"
+                try:
+                    wf = float(robot.get_gripper_state(fix_g).width)
+                    wm = float(robot.get_gripper_state(mov_g).width)
+                    grip_job = (fix_g, mov_g, wf, wm)
+                except Exception as exc:
+                    print(f"⚠ 爪宽读取失败（本次跳过爪镜像）：{exc}", file=sys.stderr)
+            if grip_job is not None:
+                _, _, wf, wm = grip_job
+                print(f"  爪宽镜像：{mov_g} {wm * 1000:.1f}mm → {wf * 1000:.1f}mm"
+                      f"（{'闭' if wf < wm else '开'}{abs(wm - wf) * 1000:.1f}mm）"
+                      + ("（dry-run 不下发）" if args.dry_run else ""))
             if not args.dry_run and not args.yes:
                 input(f"⚠ {moving} 将移动到镜像位（大范围单臂动作）。"
                       "确认双臂空手（带件禁用）、无遮挡、急停可及后回车…")
-            return restore_arms_stream(pose, plan, speed=args.speed,
-                                       dry_run=args.dry_run, yes=True, robot=robot)
+            rc = restore_arms_stream(pose, plan, speed=args.speed,
+                                     dry_run=args.dry_run, yes=True, robot=robot)
+            if rc == 0 and grip_job is not None and not args.dry_run:
+                _, mov_g, wf, _ = grip_job
+                rc = mirror_grip_send(robot, grip_job[0], mov_g, wf)
+            return rc
         finally:
             robot.request_shutdown()
             robot.wait_for_shutdown()

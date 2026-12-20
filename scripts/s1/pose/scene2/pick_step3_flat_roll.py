@@ -42,7 +42,7 @@ if True:
 
 CHAINS = ("right_arm", "left_arm")
 DT = 1.0 / 30.0
-DEG_SPEED = 20.0         # 滚转角速度 deg/s
+DEG_SPEED = 4.0          # 滚转角速度 deg/s（12-18 从 20→8→4 逐步放慢：真机用户反馈）
 PF_PROJ_FLOOR = 0.05     # 目标法线在 ⊥开口轴 平面投影的最小长度（滚转可定义性）
 
 
@@ -55,7 +55,7 @@ def fk(motion, chain, q):
 
 
 def run(robot, motion, *, slope_deg=28.5, normal_azim=0.0, grip_mount=20.5,
-        yes=False, dry_run=False):
+        deg_speed=None, yes=False, dry_run=False):
     lims = load_limits()
     elev_t = math.radians(slope_deg - 90.0)          # into-slope 法线仰角
     az = math.radians(normal_azim)
@@ -95,7 +95,7 @@ def run(robot, motion, *, slope_deg=28.5, normal_azim=0.0, grip_mount=20.5,
               f"→ 目标 {slope_deg - 90.0:+.1f}°，绕开口轴滚转 "
               f"{math.degrees(droll):+.2f}°（位置冻结 "
               f"@{', '.join(f'{v:+.4f}' for v in ee[0:3])}）", flush=True)
-        n = max(2, int(math.ceil(abs(math.degrees(droll)) / DEG_SPEED * 30)))
+        n = max(2, int(math.ceil(abs(math.degrees(droll)) / (deg_speed or DEG_SPEED) * 30)))
         q_tgt0 = quat_mul(axis_quat(y_ax, droll), ee[3:7])
         rows = []
         q_prev = q0.copy()
@@ -187,6 +187,8 @@ def main():
                     help="into-slope 法线方位角 deg（默认 0=坡向沿 ±x）")
     ap.add_argument("--grip-mount", type=float, default=20.5,
                     help="新爪安装角 deg（12-10 实测 20.5；0=旧爪行为）")
+    ap.add_argument("--deg-speed", type=float, default=DEG_SPEED,
+                    help="滚转角速度 deg/s（默认 8，12-18 从 20 放慢）")
     ap.add_argument("--dry-run", action="store_true", help="只规划打印，不运动")
     ap.add_argument("--yes", action="store_true", help="跳过回车确认")
     args = ap.parse_args()
@@ -201,7 +203,7 @@ def main():
             return 2
         return run(robot, motion, slope_deg=args.slope_deg,
                    normal_azim=args.normal_azim, grip_mount=args.grip_mount,
-                   yes=args.yes, dry_run=args.dry_run)
+                   deg_speed=args.deg_speed, yes=args.yes, dry_run=args.dry_run)
     finally:
         robot.request_shutdown()
         robot.wait_for_shutdown()
