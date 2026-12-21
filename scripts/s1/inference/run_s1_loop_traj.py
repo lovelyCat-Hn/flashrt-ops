@@ -101,6 +101,8 @@ ap.add_argument("--skip-warm", action="store_true",
                 help="跳过 --exec 就位 warm（人工/姿态工具已就位时用；漂移护栏"
                      "基准=当前实际关节位。不影响跑完归位——归位目标同样走"
                      "warm_pose，不想要归位另配 --no-tail-home）")
+ap.add_argument("--wait-nav-fd", type=int, metavar="FD",
+                help="编排器传入的本地套接字。先加载和预热，导航成功后才启动控制器")
 ap.add_argument("--rounds", type=int, default=None,
                 help="换块次数（每块消费到水位即换，弃尾；config [loop].rounds）")
 ap.add_argument("--execute-actions-per-chunk", "--n-action-steps",
@@ -1005,31 +1007,42 @@ RT.robot = robot   # _fatal_hook 的 SDK 优雅三连用（common/loop/runtime�
 sensors = {getattr(SensorType, c) for c in list(CAM_MAP.values())[:VIEWS]}
 if not robot.init(sensors):
     raise SystemExit("robot.init 失败")
-time.sleep(5)
-st = robot.start_controller("all")
-print(f"start_controller('all') → {st}")
-if not str(st).startswith("ControlStatus.SUCCESS"):
-    raise SystemExit("控制器未 SUCCESS，终止（排查 SDK/急停/控制器状态）")
-
-if args.nav_suspend:
-    print("[nav-suspend] S1 无导航栈——旗标生效为 no-op（兼容档键保留）")
 
 
-# ── 就位/归位 warm 已收编 common/bodies/s1.py（步2b-2，s1_warm）──
-if args.do_exec:
-    if args.skip_warm:
-        print("[warm] --skip-warm：跳过就位（人工已就位；起始位=当前实际关节位）")
+def start_control():
+    st = robot.start_controller("all")
+    print(f"start_controller('all') → {st}")
+    if not str(st).startswith("ControlStatus.SUCCESS"):
+        raise SystemExit("控制器未 SUCCESS，终止（排查 SDK/急停/控制器状态）")
+
+    if args.nav_suspend:
+        print("[nav-suspend] S1 无导航栈——旗标生效为 no-op（兼容档键保留）")
+
+    # ── 就位/归位 warm 已收编 common/bodies/s1.py（步2b-2，s1_warm）──
+    if args.do_exec:
+        if args.skip_warm:
+            print("[warm] --skip-warm：跳过就位（人工已就位；起始位=当前实际关节位）")
+        else:
+            input("\n⚠ --exec 就位 warm：臂+头 @0.15 rad/s 慢速 → torso @0.2 → 双爪"
+                  "（目标 S1_HOME_POSE，config/s1.toml [warm_pose] 可覆盖）。"
+                  "确认急停可及后回车开始…")
+            if not s1_warm(robot, "就位"):
+                raise SystemExit("warm 未 SUCCESS，终止（排查 SDK/急停/控制器状态）")
     else:
-        input("\n⚠ --exec 就位 warm：臂+头 @0.15 rad/s 慢速 → torso @0.2 → 双爪"
-              "（目标 S1_HOME_POSE，config/s1.toml [warm_pose] 可覆盖）。"
-              "确认急停可及后回车开始…")
-        if not s1_warm(robot, "就位"):
-            raise SystemExit("warm 未 SUCCESS，终止（排查 SDK/急停/控制器状态）")
-else:
-    print("[warm] 干跑跳过就位（--exec 才动）")
+        print("[warm] 干跑跳过就位（--exec 才动）")
 
-HOME = read_joints(robot, ARM_NAMES)   # 起始位 = 漂移护栏基准（warm 后读）
-print(f"起始位（漂移护栏基准）: {np.round(HOME, 3).tolist()}")
+    home = read_joints(robot, ARM_NAMES)   # 起始位 = 漂移护栏基准（warm 后读）
+    print(f"起始位（漂移护栏基准）: {np.round(home, 3).tolist()}")
+    return home
+
+
+if args.wait_nav_fd is None:
+    time.sleep(5)
+    HOME = start_control()
+else:
+    # 仅订阅传感器，原有 5 秒稳定时间与模型加载重叠。
+    sensors_ready_at = time.monotonic() + 5
+    print("[预加载] 开始加载模型，暂不启动控制器", flush=True)
 
 t0 = time.time()
 if args.policy == "pi05":
@@ -1052,6 +1065,8 @@ else:  # fineart_vla_s1：config/stats 来源不同；predict 包装层通用（
     ns = state_stats_ns(CKPT)   # preprocessor q01/q99 → ns dict（(27,) 硬闸）
 print(f"tier=int8_full views={VIEWS} | load {time.time() - t0:.1f}s")
 
+if args.wait_nav_fd is not None:
+    time.sleep(max(0, sensors_ready_at - time.monotonic()))
 obs = grab_views(robot)
 state0 = state_from_joints(read_joints(robot, STATE_NAMES))
 state_n0 = normalize_state(state0, ns)
@@ -1129,6 +1144,15 @@ if args.subtask_goal:
 # ── 引擎回填（一次，TE.run() 前；init 全就位）。TE.run() 不返回（内部
 #    归位 + SDK 优雅三连 + os._exit）──
 import common.loop.traj_engine as TE
+
+if args.wait_nav_fd is not None:
+    # 导航和 pick_pre 完成后才接管。TE.run() 会重新取图、读关节并预测首块。
+    import socket
+    with socket.socket(fileno=args.wait_nav_fd) as gate:
+        gate.sendall(b"R")
+        if gate.recv(1) != b"G":
+            raise RuntimeError("未收到导航成功信号，中止推理")
+    HOME = start_control()
 
 TE.args = args
 TE.robot = robot

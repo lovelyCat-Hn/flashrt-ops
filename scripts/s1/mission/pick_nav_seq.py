@@ -1,6 +1,6 @@
 """pick 位三步序列（2026-12-03 单会话版）：收臂 → 导航 pick_1 → 抓取姿态。
 
-  ① restore pose_1203b   双臂收拢（行车姿态，restore 只动双臂）
+  ① restore pose_1203b   双臂收拢（行车姿态）+ 躯干降至 0.342（12-20 补）
   ② go pick_1            底盘导航（pns_point.do_go：地图一致性闸+可达闸+到位判据）
   ③ restore pick_pre     双臂复位到预抓取姿态（含躯干高度 0.342）
 
@@ -32,6 +32,7 @@ sys.path.insert(0, str(_ROOT / "pose"))
 sys.path.insert(0, str(_ROOT / "nav"))
 
 import pns_point                       # noqa: E402  尾部 __main__ 护栏，import 无副作用
+import pose_lib                        # noqa: E402
 from pose_lib import load_lib, restore_arms_stream   # noqa: E402
 
 POSE_TUCKED = "pose_1203b"
@@ -41,6 +42,20 @@ NAV_RC = {0: "成功", 2: "初始化或定位失败", 3: "不可达未下发", 4
 ARM_SPEED = 0.5                        # 臂关节流速度 rad/s（与 restore 默认一致）
 
 
+def restore_torso(robot, pose, title, dry_run):
+    """档位含 torso 时补躯干复位（12-20：臂值按档位躯干高度标定，躯干不
+    对上则末端整体偏移——场景2 链常把躯干留在 0.73 顶格）。用 stream_torso
+    平滑梯形（SDK 单发阻塞起步冲）。返回 rc。"""
+    torso = pose.get("torso")
+    if not torso:
+        return 0
+    target = float(torso[0])
+    if dry_run:
+        print(f"[{title}] dry-run：躯干 → {target:.3f} m（零运动）")
+        return 0
+    return pose_lib.stream_torso(robot, target)
+
+
 def main():
     ap = argparse.ArgumentParser(description="收臂→导航 pick_1→复位抓取姿态（单 SDK 会话）")
     ap.add_argument("--label", default="pick_1", help="导航目标点位标签（默认 pick_1）")
@@ -48,6 +63,9 @@ def main():
                     help="导航速度上限 m/s（默认 0.25，规划层硬顶 0.3）")
     ap.add_argument("--dry-run", action="store_true",
                     help="臂只规划；导航只做闸门/可达性查询不下发（控制器切换照做）")
+    ap.add_argument("--no-col", action="store_true",
+                    help="关导航执行碰撞检查（pick_1 贴墙点：墙距 < 底盘模型半径，"
+                         "开着检查必在 ~0.3m 残差被拦『未到位』）")
     ap.add_argument("--yes", action="store_true", help="跳过开链确认")
     args = ap.parse_args()
 
@@ -59,7 +77,8 @@ def main():
 
     print("序列共 3 步（单 SDK 会话，零子进程）：")
     print(f"  ① restore {POSE_TUCKED}   双臂收拢")
-    print(f"  ② go {args.label} --speed {args.speed}   底盘导航")
+    print(f"  ② go {args.label} --speed {args.speed}   底盘导航"
+          + ("（无碰撞检查）" if args.no_col else ""))
     print(f"  ③ restore {POSE_GRASP}   抓取姿态")
     if args.dry_run:
         print("\n[dry-run] 臂只规划、导航只查闸门不下发（底盘控制器切换照做）")
@@ -81,12 +100,15 @@ def main():
 
     t_all = time.monotonic()
     try:
-        # ① 收臂
+        # ① 收臂（双臂 + 躯干降到行车高度）
         print(f"\n{'=' * 52}\n== 步骤 1/3·收臂（{POSE_TUCKED}）\n{'=' * 52}", flush=True)
         rc = restore_arms_stream(lib["poses"][POSE_TUCKED],
                                  ["right_arm", "left_arm"],
                                  speed=ARM_SPEED, dry_run=args.dry_run,
                                  yes=True, robot=robot)
+        if rc == 0:
+            rc = restore_torso(robot, lib["poses"][POSE_TUCKED], "收臂",
+                               args.dry_run)
         print(f"── 步骤 1 rc={rc}" + (" ✓" if rc == 0 else " ✗ 停链"), flush=True)
         if rc != 0:
             return rc
@@ -96,7 +118,8 @@ def main():
         print(f"\n{'=' * 52}\n== 步骤 2/3·导航 {args.label}\n{'=' * 52}", flush=True)
         opts = {"file": pns_point.DEFAULT_FILE, "note": "", "force": False,
                 "ignore_map": False, "dry": args.dry_run, "speed": args.speed,
-                "timeout": 120.0, "omni": False}
+                "timeout": 120.0, "omni": False, "no_col": args.no_col,
+                "relocal": None}
         t0 = time.monotonic()
         rc = pns_point.do_go(opts, args.label)
         try:
@@ -110,12 +133,15 @@ def main():
             return rc
         time.sleep(0.3)
 
-        # ③ 抓取姿态
+        # ③ 抓取姿态（双臂 + 躯干对齐档位高度）
         print(f"\n{'=' * 52}\n== 步骤 3/3·抓取姿态（{POSE_GRASP}）\n{'=' * 52}", flush=True)
         rc = restore_arms_stream(lib["poses"][POSE_GRASP],
                                  ["right_arm", "left_arm"],
                                  speed=ARM_SPEED, dry_run=args.dry_run,
                                  yes=True, robot=robot)
+        if rc == 0:
+            rc = restore_torso(robot, lib["poses"][POSE_GRASP], "抓取姿态",
+                               args.dry_run)
         print(f"── 步骤 3 rc={rc}" + (" ✓" if rc == 0 else " ✗ 停链"), flush=True)
         if rc != 0:
             return rc

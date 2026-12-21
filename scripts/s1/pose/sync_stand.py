@@ -382,7 +382,7 @@ def _min_margins(table, lims):
 
 def run(robot, motion, *, angle=None, probe=False, inspect=False, grip=None,
         pivot_d=0.0, pivot_xyz=None, body_side=None, deg_speed=7.5,
-        grip_mount=20.5, yes=False, dry_run=False, settle=True):
+        grip_mount=20.5, dip_tol=1e-6, yes=False, dry_run=False, settle=True):
     lims = load_limits()
     an = analyze(motion, grip_mount_deg=grip_mount)
     print_analysis(an, lims, robot if inspect else None)
@@ -406,7 +406,11 @@ def run(robot, motion, *, angle=None, probe=False, inspect=False, grip=None,
 
         def body_safe(r):
             for t in np.linspace(0.125, 1.0, 8):
-                if float((quat_to_R(axis_quat(u, r * t)) @ b)[2]) < b0 - 1e-6:
+                # dip_tol：件体方向 z 的允许下陷量（单位向量 z 当量）。悬挂件
+                # 从倾斜转铅垂时件体自然下垂 1-2mm（z 当量 ~0.004），零容差会
+                # 误杀正确小根、逼选 ±180° 翻转根（12-20 场景1 实证）；
+                # scene2 台面俯冲是几十度 dip，远超此容差照样拦。
+                if float((quat_to_R(axis_quat(u, r * t)) @ b)[2]) < b0 - dip_tol:
                     return False
             return True
 

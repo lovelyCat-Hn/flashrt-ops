@@ -295,6 +295,100 @@ def restore_group_sdk(robot, group, values):
     return 0
 
 
+def stream_torso(robot, target, cruise=0.2, acc=0.05, hz=30.0, tol=0.005,
+                 hold_s=0.6, timeout_s=60.0):
+    """躯干梯形流式抬落（12-20）：restore_group_sdk 的单发阻塞指令加速度在
+    SDK 内部不可控，带载起步太冲；本函数 30Hz 逐拍下发目标高度，梯形
+    速度曲线（加速度自控）。控制器两级尝试同 restore_group_sdk。
+    返回 rc：0=到位（|h−target|≤tol），5=控制器/超时失败。"""
+    import math as _m
+    import time as _t
+    names = ["torso_lift_joint1"]
+    ok_ctrl = False
+    for acq in ("torso_pvt_ctrl", None):
+        try:
+            if acq:
+                print(f"[torso] acquire {acq} → {robot.acquire_controller(acq)}")
+            st_s = robot.start_controller("torso")
+            print(f"[torso] start → {st_s}")
+            if not str(st_s).startswith("ControlStatus.SUCCESS"):
+                continue
+            ok_ctrl = True
+            break
+        except Exception as exc:
+            print(f"[torso] 控制器路径异常（{acq}）：{exc}", file=sys.stderr)
+    if not ok_ctrl:
+        return 5
+
+    h0 = float(robot.get_joint_positions(joint_names=names)[0])
+    d = float(target) - h0
+    ad = abs(d)
+    if ad < 1e-6:
+        return 0
+    sign = 1.0 if d > 0 else -1.0
+    a = max(0.005, float(acc))
+    vmax = max(0.01, float(cruise))
+    d_acc = vmax * vmax / (2.0 * a)
+    if 2.0 * d_acc >= ad:            # 三角形剖面（行程短/加速度小）
+        t_peak = _m.sqrt(ad / a)
+        T = 2.0 * t_peak
+        peak = a * t_peak
+    else:                            # 梯形
+        t_a = vmax / a
+        T = ad / vmax + vmax / a
+    print(f"[torso] 流式规划：行程 {ad*1000:.0f}mm 巡航 {vmax} 加速度 {a} m/s²"
+          + (f"（三角剖面 峰速 {peak:.2f}）" if 2.0 * d_acc >= ad
+             else f"（梯形 加速段 {t_a:.1f}s）")
+          + f" 总时长 {T:.1f}s", flush=True)
+
+    def h_at(el):
+        el = min(max(el, 0.0), T)
+        if 2.0 * d_acc >= ad:
+            if el < t_peak:
+                s = 0.5 * a * el * el
+            else:
+                s = ad - 0.5 * a * (T - el) ** 2
+        else:
+            if el < t_a:
+                s = 0.5 * a * el * el
+            elif el < T - t_a:
+                s = 0.5 * a * t_a * t_a + vmax * (el - t_a)
+            else:
+                s = ad - 0.5 * a * (T - el) ** 2
+        return h0 + sign * s
+
+    t0 = _t.perf_counter()
+    nxt = t0
+    dt = 1.0 / hz
+    done_at = None
+    while True:
+        el = _t.perf_counter() - t0
+        if el > timeout_s:
+            print(f"[torso] ✗ 流式超时（{timeout_s:.0f}s）", file=sys.stderr)
+            return 5
+        h = h_at(el)
+        robot.set_joint_positions([h], joint_names=names, is_blocking=False,
+                                  speed_rad_s=max(vmax, 2 * a), timeout_s=1.0)
+        cur = float(robot.get_joint_positions(joint_names=names)[0])
+        if abs(cur - float(target)) <= tol:
+            if done_at is None:
+                done_at = el
+            if el - done_at >= hold_s:
+                break
+        else:
+            done_at = None
+        nxt += dt
+        slp = nxt - _t.perf_counter()
+        if slp > 0:
+            _t.sleep(slp)
+        else:
+            nxt = _t.perf_counter()
+    fin = float(robot.get_joint_positions(joint_names=names)[0])
+    print(f"[torso] 流式到位：终高 {fin:.3f} m（差 {abs(fin-target)*1000:.1f}mm）",
+          flush=True)
+    return 0 if abs(fin - float(target)) <= tol else 5
+
+
 def main():
     ap = argparse.ArgumentParser(description="S1 姿态库（单一 YAML 管理）")
     sub = ap.add_subparsers(dest="cmd", required=True)

@@ -52,8 +52,11 @@ def send_width(robot, width, speed, effort):
 
 
 def run(robot, motion, *, target=W_MIN, speed=0.005, hold=5.0, effort=DEFAULT_EFFORT,
-        start_width=None, yes=False, dry_run=False, settle=True):
-    """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。"""
+        start_width=None, yes=False, dry_run=False, settle=True,
+        allow_below_min=False):
+    """单阶段执行（pose_prep 链式调用入口）：不 init/shutdown，调用方管理生命周期。
+    allow_below_min=True 放开 W_MIN 钳位（12-20 用户定案试 4mm 深压：SDK 是否
+    收低于出厂下限 7mm 的指令只有真机知道，拒收则下发报错停链）。"""
     try:
         time.sleep(0.5 if settle else 0.2)
         cur = {}
@@ -68,7 +71,8 @@ def run(robot, motion, *, target=W_MIN, speed=0.005, hold=5.0, effort=DEFAULT_EF
             print(f"✗ 起始宽度 {w0*1000:.1f}mm 不在行程内且未给 --start-width，"
                   "（爪回读可能不可靠），请显式指定", file=sys.stderr)
             return 3
-        target = min(max(target, W_MIN), W_MAX)
+        if not allow_below_min:
+            target = min(max(target, W_MIN), W_MAX)
         if target >= w0:
             print(f"✗ 目标 {target*1000:.1f}mm ≥ 起始 {w0*1000:.1f}mm（只会张开），拒绝",
                   file=sys.stderr)
@@ -146,6 +150,8 @@ def main():
                          "出厂默认 5——12-02 实测 10 夹钣金件会滑）")
     ap.add_argument("--start-width", type=float, default=None,
                     help="起始宽度 m（默认用爪回读；回读不可靠时必给）")
+    ap.add_argument("--allow-below-min", action="store_true",
+                    help="放开 7mm 行程下限钳位（试 4mm 深压用；SDK 拒收会报错）")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", action="store_true")
     args = ap.parse_args()
@@ -162,7 +168,8 @@ def main():
             print("✗ motion init 失败（service_motion_plan 没跑？）"); return 2
         return run(robot, motion, target=target, speed=args.speed, hold=args.hold,
                    effort=args.effort, start_width=args.start_width,
-                   yes=args.yes, dry_run=args.dry_run)
+                   yes=args.yes, dry_run=args.dry_run,
+                   allow_below_min=args.allow_below_min)
     finally:
         robot.request_shutdown()
         robot.wait_for_shutdown()

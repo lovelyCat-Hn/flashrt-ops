@@ -44,7 +44,9 @@ except ImportError as e:
 HZ = 30.0
 POS_TOL = 0.002        # 位置误差判据 m
 Z_TOL = 0.0015         # z 锁死判据 m
-SPAN_TOL = 0.002       # 爪距形变守卫 m（IK 逐点噪声级，实测 1mm 触发过紧 12-01）
+SPAN_TOL = 0.003       # 爪距形变守卫 m（IK 逐点噪声级；12-20 放宽 2→3mm：
+                       # ⓪躯干抬升后臂系高位伸展构型（z~1.27/爪距 777mm）逐采样
+                       # 噪声实测 2.1mm，与 retract_arms_sync 同族守卫 0.003 对齐）
 JOINT_STEP_CAP = 0.05
 ANG_TOL = 0.2          # 度，已到位判据
 

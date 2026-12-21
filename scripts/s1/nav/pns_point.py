@@ -3,7 +3,7 @@
 
 子命令:
   record LABEL [--note TEXT] [--force]   把当前位姿存成标签 LABEL
-  go LABEL [--speed V] [--omni] [--dry-run] [--timeout S] [--ignore-map]
+  go LABEL [--speed V] [--omni] [--dry-run] [--timeout S] [--ignore-map] [--no-col]
                                          直接导航到该标签
   list                                    列出已录点位
   rm LABEL                                删除标签
@@ -361,19 +361,20 @@ def do_go(opts, label):
     if opts["dry"]:
         print("[dry-run] 不下发运动")
         return 0
-    if reach is False:
+    if reach is False and not opts.get("no_col"):
         print("[reach] pns 判不可达，不下发")
         return 3
 
     speed = opts["speed"]
     max_vel = np.array([speed, speed, min(0.5, speed * 1.5)], dtype=np.float64)
     timeout = opts["timeout"]
-    print("[nav] 下发 pose_frame=map omni_plan=%s max_vel=%s timeout=%.0fs"
-          % (opts["omni"], max_vel.round(3).tolist(), timeout))
+    print("[nav] 下发 pose_frame=map omni_plan=%s collision_check=%s max_vel=%s timeout=%.0fs"
+          % (opts["omni"], not opts.get("no_col"), max_vel.round(3).tolist(), timeout))
 
     t0 = time.time()
     res = nav.navigate_to_goal_v2(goal, max_vel, pose_frame="map",
-                                  enable_collision_check=True, is_blocking=False,
+                                  enable_collision_check=not opts.get("no_col"),
+                                  is_blocking=False,
                                   timeout=timeout, omni_plan=opts["omni"])
     print("[nav] 返回", res)
 
@@ -451,7 +452,7 @@ def do_go(opts, label):
 def parse(argv):
     opts = {"file": DEFAULT_FILE, "note": "", "force": False, "speed": 0.2,
             "omni": False, "dry": False, "timeout": 120.0, "ignore_map": False,
-            "relocal": None}
+            "relocal": None, "no_col": False}
     pos = []
     i = 0
     while i < len(argv):
@@ -466,6 +467,8 @@ def parse(argv):
             opts["speed"] = float(argv[i + 1]); i += 2
         elif a == "--omni":
             opts["omni"] = True; i += 1
+        elif a == "--no-col":
+            opts["no_col"] = True; i += 1
         elif a == "--dry-run":
             opts["dry"] = True; i += 1
         elif a == "--timeout":
