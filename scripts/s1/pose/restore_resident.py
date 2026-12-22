@@ -135,14 +135,14 @@ def center_local(robot, center_target):
     from kin_local import fk, ik_arm, load_limits
     from retract_arms_sync import stream_table
     lims = load_limits()
-    torso_h = float(robot.get_joint_positions(joint_names=[TORSO_J])[0])
+    torso_h = float(robot.get_joint_positions(joint_names=[TORSO_JOINT])[0])
     cur_q, ee = {}, {}
     for c in ARMS:
         names = [f"{c}_joint{i}" for i in range(1, 8)]
         q = np.array(robot.get_joint_positions(joint_names=names), dtype=float)
         cur_q[c] = q
         qmap = dict(zip(names, q.tolist()))
-        qmap[TORSO_J] = torso_h
+        qmap[TORSO_JOINT] = torso_h
         pr, qr = fk(qmap, f"{c}_end_effector_mount_link")
         ee[c] = (pr, qr)
     mid = (ee["right_arm"][0] + ee["left_arm"][0]) / 2.0

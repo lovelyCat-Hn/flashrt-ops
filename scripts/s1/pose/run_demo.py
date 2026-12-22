@@ -196,7 +196,8 @@ def run_flow(rounds):
     while read_key() not in (b"\r", b"\n"):
         pass
     run_step("[4/4] 底盘后退 20 cm，速度上限 0.15 m/s",
-             "nav/pns_move_relative.py", "-0.20", "--omni", "--speed", "0.15")
+             "nav/pns_move_relative.py", "-0.20", "--omni", "--speed", "0.15",
+             "--no-col")
     print("\n场景一四步流程完成。")
 
 

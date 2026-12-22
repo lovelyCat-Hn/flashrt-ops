@@ -14,6 +14,7 @@
   --jerk J        全局加加速度上限 m/s^3（可选，与 --acc 配套使用）
   --pos X Y       改用 map 系绝对目标，忽略 dist
   --yaw DEG       绝对目标模式下指定终点朝向，缺省保持当前朝向
+  --no-col        关可达预检拒发+执行期碰撞检查（贴墙起点模型半径误拦用）
   --dry-run       只做可达性查询，不下发运动
   --timeout S     单次任务超时，默认 40 s
 
@@ -54,6 +55,7 @@ ABS_XY = None
 ABS_YAW = None
 DRY = False
 TIMEOUT = 40.0
+NO_COL = False
 
 args = sys.argv[1:]
 i = 0
@@ -61,6 +63,11 @@ while i < len(args):
     a = args[i]
     if a == "--omni":
         OMNI = True
+        i += 1
+    elif a == "--no-col":
+        # 关可达预检拒发+执行期碰撞检查（12-21：贴墙起点 0.42m<模型半径
+        # 0.591m 时起点本身在模型意义上压墙，任何路径被判不可达 rc=3）
+        NO_COL = True
         i += 1
     elif a == "--dry-run":
         DRY = True
@@ -172,9 +179,11 @@ def main():
     if DRY:
         print('[dry-run] 不下发运动')
         return 0
-    if reach is False:
+    if reach is False and not NO_COL:
         print('[reach] pns 判不可达，不下发')
         return 3
+    if reach is False and NO_COL:
+        print('[reach] pns 判不可达 —— --no-col 已忽略预检，继续下发')
 
     max_vel = np.array([SPEED, SPEED, min(0.5, SPEED * 1.5)], dtype=np.float64)
     print('[nav] 下发 omni_plan=%s max_vel=%s timeout=%.0fs'
@@ -182,10 +191,12 @@ def main():
     t0 = time.time()
     if mode == 'rel':
         res = nav.navigate_to_goal_v2(goal, max_vel, pose_frame='base_link',
-                                      enable_collision_check=True, is_blocking=False,
+                                      enable_collision_check=not NO_COL,
+                                      is_blocking=False,
                                       timeout=TIMEOUT, omni_plan=OMNI)
     else:
-        res = nav.navigate_to_goal(goal, enable_collision_check=True, is_blocking=False,
+        res = nav.navigate_to_goal(goal, enable_collision_check=not NO_COL,
+                                   is_blocking=False,
                                    timeout=TIMEOUT, omni_plan=OMNI)
     print('[nav] 返回', res)
 
